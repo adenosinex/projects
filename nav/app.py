@@ -71,6 +71,7 @@ SERVICES = [
     ("知乎提取", "/zhihu/", "知乎文章/回答提取 + YouTube/Bilibili 视频转文字"),
     ("zipview 压缩包图片浏览", "/zipview/", "压缩包里的图片浏览：按文件夹分组，按需取图，不解压"),
     ("抖音视频流", "/douyin/", "上下滑动的短视频流：电脑上的视频，浏览器直接播"),
+    ("青龙面板", "https://ql.zin7.de/", "定时任务管理：签到脚本、环境变量、日志"),
 ]
 
 # mac-compute per-project token links (same scopes as mac-compute's
