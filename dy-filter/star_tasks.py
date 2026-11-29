@@ -30,7 +30,8 @@ import uuid
 from pathlib import Path
 
 import requests
-from sqlalchemy import or_
+from sqlalchemy import and_, exists, or_
+from sqlalchemy.orm import aliased
 
 from utils import (
     DB_DIR, DB_FILE, THUMBNAIL_DIR,
@@ -49,8 +50,8 @@ from local_source import (
 
 ACTIONS = {
     'commit_archive': '结算归档并下载 (3%)',
-    'cloud_move_only': '仅云端集中移动精选视频 (保持相对路径)',
-    'cloud_delete_rejected': '仅云端批量清理淘汰视频 (进回收站)',
+    'cloud_move_only': '仅云端集中移动精选视频到目标文件夹（平铺）',
+    'cloud_delete_rejected': '仅移动淘汰视频到 _dy_回收站（平铺）',
     'aria2_download': '仅推送精选视频到 Aria2 下载 (保持相对路径)',
     'sync_cloud': '同步 115 待筛选目录并 SHA1 去重',
     'move_small_videos': '按大小整理：移动 <1GB 视频到子文件夹（保持相对路径）',
@@ -522,7 +523,7 @@ class TaskService:
         handlers = {
             'commit_archive': _run_commit_archive,
             'cloud_move_only': _run_cloud_move,
-            'cloud_delete_rejected': _run_cloud_delete,
+            'cloud_delete_rejected': _run_cloud_recycle,
             'aria2_download': _run_aria2_download,
             'sync_cloud': _run_sync_cloud,
             'move_small_videos': _run_move_small_videos,
@@ -571,7 +572,6 @@ def _rel_dir_of(video: Video, preserve_relative_path: bool) -> str:
 
 def _run_cloud_move(ctx: TaskContext) -> int:
     cfg = get_config()
-    preserve = bool(cfg.get('preserve_relative_path', True))
 
     with Session() as session:
         starred = session.query(Video).filter(
@@ -586,52 +586,175 @@ def _run_cloud_move(ctx: TaskContext) -> int:
         ctx.log('没有需要云端移动的精选视频。')
         return 0
 
-    # 每次移动新建一个日期文件夹存放，不直接全部放到 /精选集中营 根目录
-    batch_folder = dt.datetime.now().strftime('%Y-%m-%d')
-
+    # 统一同级文件夹（2026-11-29，用户）：已标记的精选视频全部平铺进目标文件夹
+    # （配置的 target_cid，即 /精选集中营），不再建日期子文件夹，也不再保留
+    # 相对路径子目录；所有文件在目标文件夹内同级存放。
     if ctx.dry_run:
         ctx.add(move_candidates=len(starred))
-        ctx.log(f'[预览] 将移动 {len(starred)} 个精选视频到 {cfg["target_cid"]}/{batch_folder}（保持相对路径: {preserve}）')
+        ctx.log(f'[预览] 将移动 {len(starred)} 个精选视频到 {cfg["target_cid"]}（平铺，不建子文件夹）')
         return len(starred)
 
     target_root_cid = p115_manager.resolve_cid(cfg['target_cid'], create_if_missing=True)
-    batch_root_cid = p115_manager.ensure_cloud_rel_dir(target_root_cid, batch_folder)
-    ctx.log(f'本次移动新建文件夹：{cfg["target_cid"]}/{batch_folder}（CID={batch_root_cid}）')
-    ctx.update(dest_folder=f'{cfg["target_cid"]}/{batch_folder}', dest_folder_cid=str(batch_root_cid))
+    dest_cid = str(target_root_cid)
+    ctx.log(f'本次移动目标：{cfg["target_cid"]}（CID={dest_cid}），平铺，不建子文件夹')
+    ctx.update(dest_folder=cfg['target_cid'], dest_folder_cid=dest_cid)
     client = p115_manager.get_client()
 
-    # 按相对子目录分组，保持原目录相对路径结构
-    groups: dict[str, list[Video]] = {}
-    for v in starred:
-        rdir = _rel_dir_of(v, preserve)
-        groups.setdefault(rdir, []).append(v)
+    moved_total = 0
+    fids = [v.file_id for v in starred]
+    for i in range(0, len(fids), 500):
+        ctx.check()
+        chunk_fids = fids[i:i + 500]
+        chunk_ids = [v.id for v in starred[i:i + 500]]
+        resp = client.fs_move(chunk_fids, pid=int(dest_cid))
+        if isinstance(resp, dict) and resp.get('state') is False:
+            raise RuntimeError(f'云端移动失败：{resp.get("error") or resp}')
+        with Session() as session:
+            session.query(Video).filter(Video.id.in_(chunk_ids)).update(
+                {Video.cloud_moved: 1, Video.parent_cid: dest_cid},
+                synchronize_session=False,
+            )
+            session.commit()
+        moved_total += len(chunk_fids)
+        ctx.add(cloud_moved=len(chunk_fids))
+        ctx.log(f'已云端集中 {len(chunk_fids)} 个视频 -> {cfg["target_cid"]} (CID={dest_cid})')
+        for v in starred[i:i + 500]:
+            ctx.advance(v.rel_path or v.filename)
+        time.sleep(0.3)
 
+    return moved_total
+
+
+def _filter_present_candidates(ctx, candidates):
+    """存在性核对：按记录的父目录列出文件，只保留确实在父目录里的候选。
+
+    背景（2026-11-28）：批量转存后 115 后台父目录指针可能没结算完，文件按 fid
+    能查到、网页能播，但不在任何文件夹里（悬空节点），fs_move 会报 90008。
+    另外 webapi fs_files 会间歇性 405（风控），所以核对走 aps 列目录
+    （p115_manager.list_dir_children，内部已分页、失败回退 webapi）。
+    列目录失败的父目录：保守起见把该目录下的候选也视为“不在”，记入跳过清单，
+    不中止任务（下次运行或换接口复核时还能再移）。
+    返回 (movable, skipped)，skipped 每项是 (video, reason)。
+    """
+    from collections import defaultdict
+    by_parent: dict[str, list] = defaultdict(list)
+    for v in candidates:
+        by_parent[str(v.parent_cid or '')].append(v)
+    movable, skipped = [], []
+    for parent_cid, videos in by_parent.items():
+        if not parent_cid:
+            movable.extend(videos)
+            continue
+        try:
+            items = p115_manager.list_dir_children(parent_cid, show_dir=0, limit=1000)
+            present = {str(it.get('fid')) for it in items}
+        except Exception as e:
+            ctx.log(f'列父目录 {parent_cid} 失败（{e!r:.120}），跳过该目录下 {len(videos)} 个文件')
+            for v in videos:
+                skipped.append((v, 'list_failed'))
+            continue
+        for v in videos:
+            if str(v.file_id) in present:
+                movable.append(v)
+            else:
+                skipped.append((v, 'not_in_parent'))
+    return movable, skipped
+
+
+def _commit_moved(ctx, videos, dest_cid, folder_name, prefix, moved_key):
+    """把一批已移动成功的文件写回 DB + 文件缓存。返回 moved 数量。"""
+    rename_pairs = []
+    with Session() as session:
+        for v in videos:
+            orig_rel = (v.rel_path or v.detail or v.filename).replace('\\', '/').strip('/')
+            new_rel = (prefix + orig_rel).strip('/')
+            session.query(Video).filter(Video.id == v.id).update(
+                {Video.parent_cid: str(dest_cid), Video.rel_path: new_rel},
+                synchronize_session=False,
+            )
+            rename_pairs.append((orig_rel, new_rel))
+        session.commit()
+    # 文件身份缓存键跟随改名（保持缓存与 Video.rel_path 一致）；失败不影响移动。
+    cache_rename_many(rename_pairs)
+    ctx.add(**{moved_key: len(videos)})
+    return len(videos)
+
+
+def _move_chunk_resilient(ctx, client, chunk, dest_cid, folder_name, prefix, moved_key):
+    """移动一批文件（同一目标目录）。整批失败时逐个重试；仍失败的记入跳过，
+    不抛异常。返回 (moved_list, failed_list)，failed 每项是 (video, resp)。"""
+    chunk_fids = [v.file_id for v in chunk]
+    try:
+        resp = client.fs_move(chunk_fids, pid=int(dest_cid))
+        ok = isinstance(resp, dict) and resp.get('state') is not False
+    except Exception as e:
+        resp = {'error': repr(e)[:200]}
+        ok = False
+    if ok:
+        _commit_moved(ctx, chunk, dest_cid, folder_name, prefix, moved_key)
+        return list(chunk), []
+    # 整批失败：逐个重试
+    moved, failed = [], []
+    for v in chunk:
+        try:
+            r = client.fs_move([v.file_id], pid=int(dest_cid))
+            ok1 = isinstance(r, dict) and r.get('state') is not False
+        except Exception as e:
+            r = {'error': repr(e)[:200]}
+            ok1 = False
+        if ok1:
+            moved.append(v)
+        else:
+            failed.append((v, r))
+    if moved:
+        _commit_moved(ctx, moved, dest_cid, folder_name, prefix, moved_key)
+    return moved, failed
+
+
+def _run_size_move(ctx, candidates, folder_name, prefix, root_cid, moved_key):
+    """按大小移动的通用实现（move_small / move_large 共用）。
+
+    2026-11-28 加固：先按父目录核对存在性（走 aps 列目录），不在的跳过记清单；
+    移动分批，整批失败时逐个重试，仍失败的跳过继续，绝不因单个文件中止整个任务。
+    返回 (moved_total, skipped)，skipped 每项是 (video, reason)。
+    """
+    client = p115_manager.get_client()
+    movable, skipped = _filter_present_candidates(ctx, candidates)
+    if skipped:
+        ctx.log(f'存在性核对：{len(movable)} 个在原位，{len(skipped)} 个不在记录的父目录里（跳过，见任务结果）')
+    if not movable:
+        return 0, skipped
+    groups: dict[str, list] = {}
+    for v in movable:
+        rdir = _rel_dir_of(v, True)
+        groups.setdefault(rdir, []).append(v)
     moved_total = 0
     for rdir, videos in groups.items():
         ctx.check()
-        dest_cid = p115_manager.ensure_cloud_rel_dir(batch_root_cid, rdir) if rdir else batch_root_cid
-        fids = [v.file_id for v in videos]
-        for i in range(0, len(fids), 500):
+        dest_cid = p115_manager.ensure_cloud_rel_dir(root_cid, rdir) if rdir else root_cid
+        for i in range(0, len(videos), 200):
             ctx.check()
-            chunk_fids = fids[i:i + 500]
-            chunk_ids = [v.id for v in videos[i:i + 500]]
-            resp = client.fs_move(chunk_fids, pid=int(dest_cid))
-            if isinstance(resp, dict) and resp.get('state') is False:
-                raise RuntimeError(f'云端移动失败：{resp.get("error") or resp}')
-            with Session() as session:
-                session.query(Video).filter(Video.id.in_(chunk_ids)).update(
-                    {Video.cloud_moved: 1, Video.parent_cid: str(dest_cid)},
-                    synchronize_session=False,
-                )
-                session.commit()
-            moved_total += len(chunk_fids)
-            ctx.add(cloud_moved=len(chunk_fids))
-            ctx.log(f'已云端集中 {len(chunk_fids)} 个视频 -> {batch_folder}/{rdir or "根目录"} (CID={dest_cid})')
-            for v in videos[i:i + 500]:
-                ctx.advance(v.rel_path or v.filename)
-            time.sleep(0.3)
+            chunk = videos[i:i + 200]
+            moved, failed = _move_chunk_resilient(ctx, client, chunk, dest_cid, folder_name, prefix, moved_key)
+            moved_total += len(moved)
+            for v, r in failed:
+                skipped.append((v, f'move_failed: {r}'))
+            if moved:
+                ctx.log(f'已移动 {len(moved)} 个视频 -> {folder_name}/{rdir or "根目录"} (CID={dest_cid})')
+                for v in moved:
+                    ctx.advance(v.rel_path or v.filename)
+            time.sleep(1.0)
+    return moved_total, skipped
 
-    return moved_total
+
+def _log_skipped(ctx, skipped):
+    """把跳过清单记进任务日志与任务结果（供前端展示），不抛异常。"""
+    if not skipped:
+        return
+    names = '、'.join((v.rel_path or v.filename) for v, _ in skipped[:10])
+    suffix = '…' if len(skipped) > 10 else ''
+    ctx.log(f'跳过 {len(skipped)} 个文件（不在记录的父目录里或移动失败，疑似未结算/悬空）：{names}{suffix}')
+    ctx.update(skipped_files=[{'id': v.id, 'rel_path': v.rel_path, 'reason': str(r)[:200]} for v, r in skipped])
 
 
 def _run_move_small_videos(ctx: TaskContext) -> int:
@@ -678,44 +801,8 @@ def _run_move_small_videos(ctx: TaskContext) -> int:
         return len(candidates)
 
     small_root_cid = p115_manager.ensure_cloud_rel_dir(inbox_cid, folder_name)
-    client = p115_manager.get_client()
-
-    groups: dict[str, list[Video]] = {}
-    for v in candidates:
-        rdir = _rel_dir_of(v, True)
-        groups.setdefault(rdir, []).append(v)
-
-    moved_total = 0
-    for rdir, videos in groups.items():
-        ctx.check()
-        dest_cid = p115_manager.ensure_cloud_rel_dir(small_root_cid, rdir) if rdir else small_root_cid
-        for i in range(0, len(videos), 200):
-            ctx.check()
-            chunk = videos[i:i + 200]
-            chunk_fids = [v.file_id for v in chunk]
-            resp = client.fs_move(chunk_fids, pid=int(dest_cid))
-            if isinstance(resp, dict) and resp.get('state') is False:
-                raise RuntimeError(f'云端移动失败：{resp.get("error") or resp}')
-            rename_pairs = []
-            with Session() as session:
-                for v in chunk:
-                    orig_rel = (v.rel_path or v.detail or v.filename).replace('\\', '/').strip('/')
-                    new_rel = (prefix + orig_rel).strip('/')
-                    session.query(Video).filter(Video.id == v.id).update(
-                        {Video.parent_cid: str(dest_cid), Video.rel_path: new_rel},
-                        synchronize_session=False,
-                    )
-                    rename_pairs.append((orig_rel, new_rel))
-                session.commit()
-            # 文件身份缓存键跟随改名（保持缓存与 Video.rel_path 一致）；失败不影响移动。
-            cache_rename_many(rename_pairs)
-            moved_total += len(chunk_fids)
-            ctx.add(small_moved=len(chunk_fids))
-            ctx.log(f'已移动 {len(chunk_fids)} 个视频 -> {folder_name}/{rdir or "根目录"} (CID={dest_cid})')
-            for v in chunk:
-                ctx.advance(v.rel_path or v.filename)
-            time.sleep(1.0)
-
+    moved_total, skipped = _run_size_move(ctx, candidates, folder_name, prefix, small_root_cid, 'small_moved')
+    _log_skipped(ctx, skipped)
     return moved_total
 
 
@@ -762,43 +849,8 @@ def _run_move_large_videos(ctx: TaskContext) -> int:
         return len(candidates)
 
     large_root_cid = p115_manager.ensure_cloud_rel_dir(inbox_cid, folder_name)
-    client = p115_manager.get_client()
-
-    groups: dict[str, list[Video]] = {}
-    for v in candidates:
-        rdir = _rel_dir_of(v, True)
-        groups.setdefault(rdir, []).append(v)
-
-    moved_total = 0
-    for rdir, videos in groups.items():
-        ctx.check()
-        dest_cid = p115_manager.ensure_cloud_rel_dir(large_root_cid, rdir) if rdir else large_root_cid
-        for i in range(0, len(videos), 200):
-            ctx.check()
-            chunk = videos[i:i + 200]
-            chunk_fids = [v.file_id for v in chunk]
-            resp = client.fs_move(chunk_fids, pid=int(dest_cid))
-            if isinstance(resp, dict) and resp.get('state') is False:
-                raise RuntimeError(f'云端移动失败：{resp.get("error") or resp}')
-            rename_pairs = []
-            with Session() as session:
-                for v in chunk:
-                    orig_rel = (v.rel_path or v.detail or v.filename).replace('\\', '/').strip('/')
-                    new_rel = (prefix + orig_rel).strip('/')
-                    session.query(Video).filter(Video.id == v.id).update(
-                        {Video.parent_cid: str(dest_cid), Video.rel_path: new_rel},
-                        synchronize_session=False,
-                    )
-                    rename_pairs.append((orig_rel, new_rel))
-                session.commit()
-            # 文件身份缓存键跟随改名（保持缓存与 Video.rel_path 一致）；失败不影响移动。
-            cache_rename_many(rename_pairs)
-            moved_total += len(chunk_fids)
-            ctx.add(large_moved=len(chunk_fids))
-            ctx.log(f'已移动 {len(chunk_fids)} 个视频 -> {folder_name}/{rdir or "根目录"} (CID={dest_cid})')
-            for v in chunk:
-                ctx.advance(v.rel_path or v.filename)
-            time.sleep(1.0)
+    moved_total, skipped = _run_size_move(ctx, candidates, folder_name, prefix, large_root_cid, 'large_moved')
+    _log_skipped(ctx, skipped)
 
     # 移动成功后把本次实际用的目标文件夹记进任务结果，供前端完成后自动切过去。
     # 只在成功完成时记（失败/取消会抛异常走不到这里；预览提前 return，也不记）；
@@ -1068,47 +1120,75 @@ def _run_settle_local(ctx: TaskContext) -> int:
     return moved_n + recycled_n
 
 
-def _run_cloud_delete(ctx: TaskContext) -> int:
+def _run_cloud_recycle(ctx: TaskContext) -> int:
+    # 1★ 淘汰视频不再删除进 115 回收站，改为平铺移到 /_dy_回收站 文件夹
+    # （2026-11-29，用户；与 5★ 平铺进 /精选集中营 对应；文件保留在
+    # _dy_回收站 文件夹内，可恢复；不再走 115 回收站的定期清理）。
+    # 只移用户手动标记的 1★：同步时因 SHA1 重复被系统自动标 1★ 的
+    # （去重件，同一 SHA1 里非最早入库的那条）不移——用户没筛过它们。
+    # 判定：同 SHA1 的云端视频里 id 最小的那条是“原件”（用户实际筛过
+    # 的），其余是去重件。cloud_deleted=1 仍作为"已处理"标记（与本地
+    # 结算一致），用于把这些文件排除在待筛/同步候选之外；parent_cid
+    # 写回新位置。
     cfg = get_config()
+    V2 = aliased(Video)
+    is_original = ~exists().where(and_(
+        V2.source_type == 'cloud',
+        V2.sha1 == Video.sha1,
+        V2.sha1 != '',
+        V2.id < Video.id,
+    ))
     with Session() as session:
         rejected = session.query(Video).filter(
             Video.source_type == 'cloud',
             or_(Video.status == STATUS_REJECTED, Video.score == 1),
             Video.cloud_deleted == 0,
             Video.file_id != '',
+            is_original,
         ).all()
+        skipped_dup = session.query(Video).filter(
+            Video.source_type == 'cloud',
+            or_(Video.status == STATUS_REJECTED, Video.score == 1),
+            Video.cloud_deleted == 0,
+            Video.file_id != '',
+            ~is_original,
+        ).count()
 
     if not rejected:
-        ctx.log('没有需要云端清理的淘汰视频。')
+        ctx.log(f'没有需要移动到 _dy_回收站 的用户标记 1★（另有 {skipped_dup} 个系统去重标记的 1★ 已跳过，不动）。')
         return 0
 
     if ctx.dry_run:
         ctx.add(delete_candidates=len(rejected))
-        ctx.log(f'[预览] 将批量删除 {len(rejected)} 个淘汰视频（进入 115 回收站兜底）')
+        ctx.log(f'[预览] 将移动 {len(rejected)} 个用户标记的 1★ 到 /_dy_回收站（平铺，不删除）；另有 {skipped_dup} 个系统去重标记的 1★ 跳过')
         return len(rejected)
 
+    recycle_cid = p115_manager.resolve_cid('/_dy_回收站', create_if_missing=True)
+    dest_cid = str(recycle_cid)
+    ctx.log(f'本次移动目标：/_dy_回收站（CID={dest_cid}），平铺，不删除')
+    ctx.update(dest_folder='/_dy_回收站', dest_folder_cid=dest_cid)
     client = p115_manager.get_client()
-    deleted_total = 0
+    moved_total = 0
     for i in range(0, len(rejected), 500):
         ctx.check()
         chunk = rejected[i:i + 500]
         fids = [v.file_id for v in chunk]
         ids = [v.id for v in chunk]
-        resp = client.fs_delete(fids)
+        resp = client.fs_move(fids, pid=int(dest_cid))
         if isinstance(resp, dict) and resp.get('state') is False:
-            raise RuntimeError(f'云端批量删除失败：{resp.get("error") or resp}')
+            raise RuntimeError(f'云端移动淘汰视频失败：{resp.get("error") or resp}')
         with Session() as session:
             session.query(Video).filter(Video.id.in_(ids)).update(
-                {Video.cloud_deleted: 1},
+                {Video.cloud_deleted: 1, Video.parent_cid: dest_cid},
                 synchronize_session=False,
             )
             session.commit()
-        deleted_total += len(fids)
+        moved_total += len(fids)
         ctx.add(cloud_deleted=len(fids))
-        ctx.log(f'已批量删除 {len(fids)} 个淘汰视频（进 115 回收站）')
+        ctx.log(f'已移动 {len(fids)} 个用户标记的 1★ -> /_dy_回收站 (CID={dest_cid})')
         time.sleep(0.4)
 
-    return deleted_total
+    return moved_total
 
 
 def _push_aria2(aria2_rpc: str, aria2_secret: str, direct_url: str, headers: dict, save_dir: str, out_name: str, req_id: str):
@@ -1224,15 +1304,15 @@ def _run_aria2_download(ctx: TaskContext) -> int:
 
 def _run_commit_archive(ctx: TaskContext):
     cfg = get_config()
-    ctx.log('阶段 1/3：云端集中移动 3% 精选视频（保持原目录相对路径）...')
+    ctx.log('阶段 1/3：云端集中移动 5★ 精选视频到目标文件夹（平铺）...')
     _run_cloud_move(ctx)
     ctx.check()
 
     if cfg.get('delete_rejected_on_commit', True):
-        ctx.log('阶段 2/3：云端批量清理淘汰视频（进 115 回收站兜底）...')
-        _run_cloud_delete(ctx)
+        ctx.log('阶段 2/3：移动淘汰视频到 _dy_回收站 文件夹（平铺）...')
+        _run_cloud_recycle(ctx)
     else:
-        ctx.log('阶段 2/3：已跳过云端删除（配置为保留淘汰视频）。')
+        ctx.log('阶段 2/3：已跳过淘汰视频移动（配置为保留淘汰视频）。')
     ctx.check()
 
     ctx.log('阶段 3/3：获取精选直链并推送到本地 Aria2 下载队列...')

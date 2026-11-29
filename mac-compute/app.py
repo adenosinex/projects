@@ -1409,14 +1409,26 @@ def _run_one_job(job):
 def _worker_loop():
     """Dispatcher: pick queued jobs and run each in its own thread.
     Concurrency is gated by next_queued() on the DB status: heavy
-    serial (except ASR, up to ASR_MAX_CONCURRENT), light up to 4."""
+    serial (except ASR, up to ASR_MAX_CONCURRENT), light up to 4.
+    A transient DB error (e.g. FD exhaustion) must never kill this
+    thread: log, sleep, retry (2026-11-27)."""
     while True:
-        job = jobstore.next_queued(HEAVY_TYPES)
+        try:
+            job = jobstore.next_queued(HEAVY_TYPES)
+        except Exception as e:
+            print(f"[worker] next_queued error: {e}, retrying in 5s", flush=True)
+            time.sleep(5)
+            continue
         if not job:
             time.sleep(1)
             continue
         job_id = job["id"]
-        jobstore.update_job(job_id, status="running", started_at=time.time(), message="running")
+        try:
+            jobstore.update_job(job_id, status="running", started_at=time.time(), message="running")
+        except Exception as e:
+            print(f"[worker] update_job error: {e}, retrying in 5s", flush=True)
+            time.sleep(5)
+            continue
         threading.Thread(target=_run_one_job, args=(job,), daemon=True).start()
 
 

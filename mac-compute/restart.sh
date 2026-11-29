@@ -12,6 +12,10 @@
 # fails loudly if the new process does not answer health.
 set -euo pipefail
 cd "$(dirname "$0")"
+export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"
+# FD ceiling: macOS default soft limit is 256; a burst once starved
+# the worker thread (sqlite3 "unable to open database file", 2026-11-27).
+ulimit -n 65536 || true
 if [ -d certs ]; then
   (cd certs && tailscale cert --min-validity 720h zindemac-mini.tail35e420.ts.net || echo "cert renewal failed, keeping existing cert") || true
 fi
