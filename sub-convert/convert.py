@@ -60,6 +60,64 @@ TEMPLATE_SUB_ID = "419387b4d5dc"
 # They are added when the target does not already have them.
 RULE_GROUPS = ["AI", "流媒体", "Telegram", "社交", "开发"]
 
+# Google service domains that must never fall through to the CN
+# DIRECT rules (2026-12-02): google.cn / services.googleapis.cn were
+# explicitly DIRECT, and the other Google .cn domains depended on
+# the client's geosite.dat vintage. Explicit suffixes placed before
+# GEOSITE,google make the routing independent of geodata, so Google
+# login state never rides the real IP. Apple CN domains stay DIRECT
+# on purpose (CN iCloud accounts need them).
+GOOGLE_PROXY_RULES = [
+    "DOMAIN-SUFFIX,googleapis.cn,节点选择",
+    "DOMAIN-SUFFIX,gstatic.cn,节点选择",
+    "DOMAIN-SUFFIX,google.cn,节点选择",
+    "DOMAIN-SUFFIX,google.com.hk,节点选择",
+    "DOMAIN-SUFFIX,googleapis.com,节点选择",
+    "DOMAIN-SUFFIX,gstatic.com,节点选择",
+    "DOMAIN-SUFFIX,google.com,节点选择",
+    "DOMAIN-SUFFIX,googleusercontent.com,节点选择",
+    "DOMAIN-SUFFIX,googlevideo.com,节点选择",
+    "DOMAIN-SUFFIX,ytimg.com,节点选择",
+    "DOMAIN-SUFFIX,ggpht.com,节点选择",
+    "DOMAIN-SUFFIX,recaptcha.net,节点选择",
+    "DOMAIN-SUFFIX,google.dev,节点选择",
+    "DOMAIN-SUFFIX,google.net,节点选择",
+    "DOMAIN-SUFFIX,g.co,节点选择",
+    "DOMAIN-SUFFIX,antigravity.google,节点选择",
+    "DOMAIN,google-ohttp-relay-safebrowsing.fastly-edge.com,节点选择",
+]
+
+
+def _fix_google_rules(rules):
+    """Route every Google service domain via 节点选择 before any CN
+    DIRECT rule can capture it, and move RULE-SET,proxy-domains
+    ahead of the CN block. Idempotent."""
+    if not isinstance(rules, list):
+        return rules
+    drop = {"DOMAIN-SUFFIX,services.googleapis.cn,DIRECT",
+            "DOMAIN-SUFFIX,google.cn,DIRECT"}
+    out = [r for r in rules
+           if r not in drop and r not in GOOGLE_PROXY_RULES]
+    pd = [r for r in out if isinstance(r, str)
+          and r.startswith("RULE-SET,proxy-domains,")]
+    out = [r for r in out if r not in pd]
+
+    def idx(pred, default=None):
+        for i, r in enumerate(out):
+            if isinstance(r, str) and pred(r):
+                return i
+        return default
+
+    cn_i = idx(lambda r: r.startswith("GEOSITE,cn,"))
+    if pd and cn_i is not None:
+        out[cn_i:cn_i] = pd
+    g_i = idx(lambda r: r.startswith("GEOSITE,google,"))
+    if g_i is None:
+        g_i = idx(lambda r: r.startswith("GEOSITE,cn,"), len(out))
+    out[g_i:g_i] = GOOGLE_PROXY_RULES
+    return out
+
+
 
 def speed_suffix(speed_bps):
     """' 2.4MB' for a measured download speed, '' when unmeasured."""
@@ -333,6 +391,7 @@ def _apply_template(template_doc, source_doc, main_deduped,
             if "节点选择" in proxies:
                 g["proxies"] = [p for p in proxies if p != "节点选择"]
 
+    doc["rules"] = _fix_google_rules(doc.get("rules"))
     return yaml.safe_dump(doc, allow_unicode=True, sort_keys=False)
 
 
@@ -511,6 +570,8 @@ def build_yaml(main_nodes, aux_nodes, direct_results, chain_results,
             members = g.get("proxies") or []
             g["proxies"] = [main_yaml_name.get(m, m) for m in members]
         doc["proxy-groups"] = list(doc["proxy-groups"]) + extra_groups
+        if any(g.get("name") == "节点选择" for g in doc["proxy-groups"]):
+            doc["rules"] = _fix_google_rules(doc.get("rules"))
         text = yaml.safe_dump(doc, allow_unicode=True, sort_keys=False)
         return text, featured_rows, relay_featured_rows
 

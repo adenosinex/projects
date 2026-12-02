@@ -98,6 +98,11 @@ def sync_cloud_videos(inbox_cid: str | None = None, task_id: str | None = None, 
     dirs_done = 0
     new_records = []
     cache_entries = []  # 首次 115 缓存：本轮扫描到的全部视频身份（相对路径键）
+    # 已入库视频的“归位”更新：同步某目录时，目录里已存在的视频要把 inbox_cid/rel_path
+    # 更新到本次同步根，否则按当前目录（inbox_cid）过滤时看不到它们（例如先同步父目录、
+    # 再同步其子目录，子目录的视频仍记在父目录名下，子目录视图为空）。
+    rehome = []  # [(fid, root_cid, parent_cid, rel_path)]
+    rehomed = 0
 
     while stack:
         cur_cid, rel_prefix = stack.pop()
@@ -138,6 +143,9 @@ def sync_cloud_videos(inbox_cid: str | None = None, task_id: str | None = None, 
             })
             if fid in existing_fids:
                 skipped_existing += 1
+                # 已入库：不重复插入，但要归位到本次同步根（更新 inbox_cid/parent_cid/rel_path），
+                # 使按当前目录过滤能看到它；保留原评分/状态/移动标记不动。
+                rehome.append((fid, str(root_cid), str(cur_cid), _c_rel))
                 continue
 
             name = (item.get('n') or f'{fid}.mp4').strip()
@@ -225,6 +233,21 @@ def sync_cloud_videos(inbox_cid: str | None = None, task_id: str | None = None, 
                 session.bulk_save_objects(new_records[i:i + 500])
                 session.commit()
 
+    # 归位已入库视频：把本次扫描到的存量视频的 inbox_cid/parent_cid/rel_path 更新到本次同步根，
+    # 这样按当前目录（inbox_cid）过滤时能看到它们。只改位置字段，不动评分/状态/移动标记。
+    if rehome:
+        with Session() as session:
+            for fid, home_cid, parent_cid, rel in rehome:
+                n = session.query(Video).filter(
+                    Video.file_id == fid, Video.source_type == 'cloud'
+                ).update(
+                    {Video.inbox_cid: home_cid, Video.parent_cid: parent_cid,
+                     Video.rel_path: rel, Video.detail: rel},
+                    synchronize_session=False,
+                )
+                rehomed += int(n or 0)
+            session.commit()
+
     # 首次 115 缓存：把本轮扫描到的全部视频身份写入 file_cache（相对路径键，
     # 全文件 SHA1）。只新增 / 补全，不覆盖本地已知的头部哈希，不改变去重与入库；
     # 失败不影响同步结果（cache_upsert_many 内部容错）。
@@ -240,6 +263,7 @@ def sync_cloud_videos(inbox_cid: str | None = None, task_id: str | None = None, 
         'dedup_rejected': dedup_rejected,
         'skipped_existing': skipped_existing,
         'dislike_skipped': dislike_skipped,
+        'rehomed': rehomed,
     }
     if task_id:
         _update_task(

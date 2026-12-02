@@ -1412,6 +1412,37 @@ def library_stats():
     return jsonify(result)
 
 
+# 目录列表：库里所有 115 待筛选目录（inbox_cid）及各自的视频数，供播放列表按目录过滤。
+# 只读本地 SQLite。按最近新增排序（max id 倒序），即最新同步的目录在最前面。
+@dy_bp.route('/library/inboxes')
+def library_inboxes():
+    with Session() as session:
+        rows = session.query(
+            Video.inbox_cid,
+            func.count(Video.id),
+            func.max(Video.id),
+        ).filter(
+            Video.source_type == 'cloud',
+            Video.inbox_cid.isnot(None),
+            Video.inbox_cid != '',
+        ).group_by(Video.inbox_cid).order_by(func.max(Video.id).desc()).all()
+        large_rows = session.query(
+            Video.inbox_cid,
+            func.count(Video.id),
+        ).filter(
+            Video.source_type == 'cloud',
+            Video.inbox_cid.isnot(None),
+            Video.inbox_cid != '',
+            Video.file_size >= 1024 * 1024 * 1024,
+        ).group_by(Video.inbox_cid).all()
+    large_map = {cid: n for cid, n in large_rows}
+    return jsonify({'success': True, 'inboxes': [
+        {'inbox_cid': cid, 'total': int(total), 'large': int(large_map.get(cid, 0)),
+         'max_id': int(max_id or 0)}
+        for cid, total, max_id in rows
+    ]})
+
+
 # 大小分桶：按大小分桶的视频体积分布（MB），供按大小整理时选阈值用。
 # 只读本地 SQLite，不调 115 接口。分桶边缘固定为 100/300/500/1024/2048/4096MB；
 # 统计口径与 move_small_videos / move_large_videos 一致（当前待筛选目录、未移动、未删除、未进大小文件夹）。

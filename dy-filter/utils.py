@@ -1583,6 +1583,11 @@ def apply_video_filters(query, request_args, session=None):
             Video.detail.startswith(directory, autoescape=True),
         ))
 
+    # 按 115 待筛选目录过滤：传 inbox_cid 只看该目录同步进来的视频；'all'/空 = 全部目录。
+    inbox_cid = (request_args.get('inbox_cid') or '').strip()
+    if inbox_cid and inbox_cid != 'all':
+        query = query.filter(Video.inbox_cid == inbox_cid)
+
     if size and str(size) != '0':
         query = apply_size_filter(query, str(size))
 

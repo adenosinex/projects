@@ -115,7 +115,7 @@
   </section>
 
   <section id="sec-screen">
-    <h2>③ 在线筛选大视频</h2>
+    <h2>③ 在线筛选当前目录</h2>
     <div class="screen-layout">
       <div class="screen-list-col">
         <div class="filter-row">
@@ -280,6 +280,8 @@ $('scan-btn').addEventListener('click', async () => {
     if (t.status === 'completed') {
       const s = t.stats || {};
       setStatus($('scan-status'), '扫到 ' + (s.scanned != null ? s.scanned : (t.processed || 0)) + ' 个视频，新增 ' + (s.added_pending || 0) + '，判重 ' + (s.dedup_rejected || 0), 'ok');
+      // 新链接已设为当前目录：播放列表自动切到刚加的这个目录，不用手动换。
+      inboxFilter = cid;
       refreshBigCount();
       loadList(1);
       refreshProgress();
@@ -345,6 +347,8 @@ const PAGE_SIZE = 50;
 let currentId = null;
 let scoring = false;
 let scoreFilter = 'unrated'; // '' = 全部未淘汰（默认后端过滤）, 'unrated' = 只看未评分, 'all' = 全部
+let inboxFilter = 'all'; // 播放列表只看的目录：始终跟随当前链接所在目录（配置里的 inbox_cid），不维护多目录
+let listNotice = ''; // 列表提示（如当前目录为空回落到全部目录时）
 
 function destroyHls() {
   if (hls) { try { hls.destroy(); } catch (e) {} hls = null; }
@@ -410,21 +414,45 @@ async function playVideo(v) {
 function listQuery(page) {
   const q = new URLSearchParams();
   q.set('source', 'cloud');
-  q.set('size', 'gte:1024');
+  // 不再按 ≥1GB 过滤：只看当前链接所在目录的全部视频（新目录可能全是小视频）。
   q.set('sort_by', SORT_BY);
   q.set('sort_order', SORT_ORDER);
   q.set('page', page);
   q.set('page_size', PAGE_SIZE);
   q.set('include_total', '1');
   if (scoreFilter) q.set('score', scoreFilter);
+  if (inboxFilter && inboxFilter !== 'all') q.set('inbox_cid', inboxFilter);
   return q.toString();
+}
+
+// 目录跟随：播放列表只看当前链接所在目录（配置里的 inbox_cid）。
+// 每次取配置里的最新值；取不到就显示全部目录。
+async function refreshInboxFilter() {
+  try {
+    const d = await api('/star/config');
+    const cfg = (d && d.config) || d || {};
+    const cid = String(cfg.inbox_cid || '').trim();
+    inboxFilter = cid || 'all';
+  } catch (e) {
+    inboxFilter = 'all';
+  }
 }
 
 async function loadList(page) {
   const box = $('video-list');
   box.innerHTML = '<div class="empty">加载中…</div>';
   try {
-    const d = await api('/videos?' + listQuery(page));
+    let d = await api('/videos?' + listQuery(page));
+    // 当前目录为空时回落到全部目录，避免刷新后列表空白无从恢复
+    // （目录视频可能记在父目录名下，或该目录尚未同步出视频）。
+    if (inboxFilter && inboxFilter !== 'all' && !(d.total > 0)) {
+      inboxFilter = 'all';
+      page = 1;
+      d = await api('/videos?' + listQuery(page));
+      listNotice = '当前目录暂无待筛视频，已显示全部目录；重新粘贴链接同步后会切回该目录。';
+    } else {
+      listNotice = '';
+    }
     listItems = d.items || [];
     listTotal = d.total || 0;
     listPage = d.page || page;
@@ -436,10 +464,11 @@ async function loadList(page) {
 
 function renderList() {
   const box = $('video-list');
+  const notice = listNotice ? '<div class="empty">' + esc(listNotice) + '</div>' : '';
   if (!listItems.length) {
-    box.innerHTML = '<div class="empty">没有符合条件的视频</div>';
+    box.innerHTML = notice + '<div class="empty">没有符合条件的视频</div>';
   } else {
-    box.innerHTML = '';
+    box.innerHTML = notice;
     listItems.forEach(v => {
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -466,8 +495,9 @@ function renderList() {
 
 async function refreshProgress() {
   try {
-    const all = await api('/videos?source=cloud&size=gte:1024&score=all&include_total=1&page=1&page_size=1');
-    const unrated = await api('/videos?source=cloud&size=gte:1024&score=unrated&include_total=1&page=1&page_size=1');
+    const inbox = (inboxFilter && inboxFilter !== 'all') ? '&inbox_cid=' + encodeURIComponent(inboxFilter) : '';
+    const all = await api('/videos?source=cloud&score=all&include_total=1&page=1&page_size=1' + inbox);
+    const unrated = await api('/videos?source=cloud&score=unrated&include_total=1&page=1&page_size=1' + inbox);
     const total = all.total || 0;
     const done = total - (unrated.total || 0);
     $('screen-progress').textContent = '已筛 ' + done + ' / 共 ' + total;
@@ -622,10 +652,13 @@ $('pace-save').addEventListener('click', async () => {
   }
 });
 
-/* 初始加载 */
+/* 初始加载：先取当前链接所在目录，再加载该目录的播放列表 */
+(async () => {
+  await refreshInboxFilter();
+  loadList(1);
+  refreshProgress();
+})();
 refreshBigCount();
-loadList(1);
-refreshProgress();
 refreshCookieStatus();
 refreshPace();
 </script>

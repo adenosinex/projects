@@ -65,6 +65,7 @@ SERVICES = [
     ("Status 状态面板", "https://status.mac.zin7.de/", "路由器和设备状态"),
     ("proxy-test 代理测试", "/proxy-test/", "订阅节点测试：直连 / 中继、速度对比"),
     ("sub-convert 订阅转换", "/convert/", "订阅转换：每小时自动测速，延迟最低的 3 个节点进「精选」"),
+    ("节点测速", "/speedtest/", "纯节点测速：延迟/抖动/真实下载速度/出口地区，可被其他节点 API 调用"),
     ("华为云 VLESS 订阅", "/s/ed68e78e2336457d9ea5d703082e1fae.yaml", "华为云广州节点 VLESS 订阅（Tailscale 直连），复制到 Clash 使用"),
     ("dy 115 视频筛选", "/dy/", "115 云端视频预筛：在线播放、打标、结算归档"),
     ("DJI 视频压缩", "/dji/", "DJI 视频压缩：HEVC 硬件加速，上传或指定 Mac 上的路径"),

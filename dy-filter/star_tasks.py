@@ -77,6 +77,23 @@ def is_size_folder_path(rel_path):
     return bool(_SIZE_FOLDER_RE.match(first))
 
 
+def _inbox_is_size_folder(inbox_cid):
+    """当前待筛选目录本身是否为按大小整理生成的子文件夹（小于X/大于X）。
+
+    移动后视频归位到大小文件夹根（inbox_cid 改为该文件夹），其 rel_path 不再带
+    大小文件夹前缀，is_size_folder_path 的前缀守卫失效；若此时在该文件夹里重跑
+    按大小整理，会把视频再移进 大于1GB/大于1GB 嵌套。此守卫按文件夹名判断：
+    当前目录已是大小文件夹时整单跳过。查名失败时返回 False（不阻断，仍有 rel_path
+    前缀与 inbox 过滤两道守卫）。
+    """
+    try:
+        info = p115_manager.get_client().fs_info(int(inbox_cid))
+        name = str((info or {}).get('file_name') or '').strip()
+        return bool(name and _SIZE_FOLDER_RE.match(name))
+    except Exception:
+        return False
+
+
 def default_size_folder(size_mb, direction='small'):
     """按阈值自动生成目标文件夹名：small 1024MB -> 小于1GB，large 1024MB -> 大于1GB。"""
     prefix = '大于' if direction == 'large' else '小于'
@@ -661,15 +678,23 @@ def _filter_present_candidates(ctx, candidates):
     return movable, skipped
 
 
-def _commit_moved(ctx, videos, dest_cid, folder_name, prefix, moved_key):
-    """把一批已移动成功的文件写回 DB + 文件缓存。返回 moved 数量。"""
+def _commit_moved(ctx, videos, dest_cid, folder_name, prefix, moved_key, root_cid):
+    """把一批已移动成功的文件写回 DB + 文件缓存。返回 moved 数量。
+
+    移动后视频归位到目标大小文件夹根（root_cid）：inbox_cid 改为 root_cid，
+    rel_path 改为相对 root_cid 的路径（相对结构保持不变，故等于移动前的 orig_rel），
+    parent_cid 改为实际落点 dest_cid。这样按当前目录（inbox_cid=目标文件夹）过滤时
+    能看到已移动的视频——此前只改 parent_cid/rel_path 不改 inbox_cid，导致提取到
+    大于1GB 后切过去列表为空。
+    """
     rename_pairs = []
     with Session() as session:
         for v in videos:
             orig_rel = (v.rel_path or v.detail or v.filename).replace('\\', '/').strip('/')
-            new_rel = (prefix + orig_rel).strip('/')
+            new_rel = orig_rel
             session.query(Video).filter(Video.id == v.id).update(
-                {Video.parent_cid: str(dest_cid), Video.rel_path: new_rel},
+                {Video.parent_cid: str(dest_cid), Video.inbox_cid: str(root_cid),
+                 Video.rel_path: new_rel, Video.detail: new_rel},
                 synchronize_session=False,
             )
             rename_pairs.append((orig_rel, new_rel))
@@ -680,7 +705,7 @@ def _commit_moved(ctx, videos, dest_cid, folder_name, prefix, moved_key):
     return len(videos)
 
 
-def _move_chunk_resilient(ctx, client, chunk, dest_cid, folder_name, prefix, moved_key):
+def _move_chunk_resilient(ctx, client, chunk, dest_cid, folder_name, prefix, moved_key, root_cid):
     """移动一批文件（同一目标目录）。整批失败时逐个重试；仍失败的记入跳过，
     不抛异常。返回 (moved_list, failed_list)，failed 每项是 (video, resp)。"""
     chunk_fids = [v.file_id for v in chunk]
@@ -691,7 +716,7 @@ def _move_chunk_resilient(ctx, client, chunk, dest_cid, folder_name, prefix, mov
         resp = {'error': repr(e)[:200]}
         ok = False
     if ok:
-        _commit_moved(ctx, chunk, dest_cid, folder_name, prefix, moved_key)
+        _commit_moved(ctx, chunk, dest_cid, folder_name, prefix, moved_key, root_cid)
         return list(chunk), []
     # 整批失败：逐个重试
     moved, failed = [], []
@@ -707,7 +732,7 @@ def _move_chunk_resilient(ctx, client, chunk, dest_cid, folder_name, prefix, mov
         else:
             failed.append((v, r))
     if moved:
-        _commit_moved(ctx, moved, dest_cid, folder_name, prefix, moved_key)
+        _commit_moved(ctx, moved, dest_cid, folder_name, prefix, moved_key, root_cid)
     return moved, failed
 
 
@@ -735,7 +760,7 @@ def _run_size_move(ctx, candidates, folder_name, prefix, root_cid, moved_key):
         for i in range(0, len(videos), 200):
             ctx.check()
             chunk = videos[i:i + 200]
-            moved, failed = _move_chunk_resilient(ctx, client, chunk, dest_cid, folder_name, prefix, moved_key)
+            moved, failed = _move_chunk_resilient(ctx, client, chunk, dest_cid, folder_name, prefix, moved_key, root_cid)
             moved_total += len(moved)
             for v, r in failed:
                 skipped.append((v, f'move_failed: {r}'))
@@ -770,6 +795,10 @@ def _run_move_small_videos(ctx: TaskContext) -> int:
     inbox_cid = str(cfg.get('inbox_cid') or '').strip()
     if not inbox_cid:
         raise ValueError('请先在云端配置中填写 115 待筛选目录 (INBOX_CID)')
+    if _inbox_is_size_folder(inbox_cid):
+        ctx.log('当前目录已是按大小整理的文件夹，无需再次按大小移动。')
+        ctx.update(total=0, processed=0)
+        return 0
     params = normalize_move_params(ctx.job.get('params'), cfg)
     max_size = params['max_size_mb'] * 1048576
     folder_name = params['folder']
@@ -818,6 +847,10 @@ def _run_move_large_videos(ctx: TaskContext) -> int:
     inbox_cid = str(cfg.get('inbox_cid') or '').strip()
     if not inbox_cid:
         raise ValueError('请先在云端配置中填写 115 待筛选目录 (INBOX_CID)')
+    if _inbox_is_size_folder(inbox_cid):
+        ctx.log('当前目录已是按大小整理的文件夹，无需再次按大小移动。')
+        ctx.update(total=0, processed=0)
+        return 0
     params = normalize_move_params(ctx.job.get('params'), cfg, direction='large')
     min_size = params['min_size_mb'] * 1048576
     folder_name = params['folder']
