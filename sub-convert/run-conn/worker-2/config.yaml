@@ -1,0 +1,180 @@
+mixed-port: 17912
+allow-lan: false
+bind-address: 127.0.0.1
+mode: rule
+log-level: warning
+ipv6: true
+external-controller: 127.0.0.1:19112
+unified-delay: true
+proxies:
+- name: shoc v4 REALITY·48443
+  type: vless
+  server: 208.123.119.252
+  port: 48443
+  uuid: 8c61a493-2686-47cd-85e7-22c4350dc21e
+  flow: xtls-rprx-vision
+  udp: true
+  tls: true
+  servername: www.microsoft.com
+  client-fingerprint: chrome
+  reality-opts:
+    public-key: 21ki6NQMUbmtcljcjYaCK4T8b68T-Hy7k51FGXoMMxk
+    short-id: a11d0405ab360ea6
+- name: shoc v6 REALITY·48443
+  type: vless
+  server: 2607:a680:1:f055::ae5b
+  port: 48443
+  uuid: 8c61a493-2686-47cd-85e7-22c4350dc21e
+  flow: xtls-rprx-vision
+  udp: true
+  tls: true
+  servername: www.microsoft.com
+  client-fingerprint: chrome
+  reality-opts:
+    public-key: 21ki6NQMUbmtcljcjYaCK4T8b68T-Hy7k51FGXoMMxk
+    short-id: a11d0405ab360ea6
+- name: shoc v4 Hy2·50211
+  type: hysteria2
+  server: 208.123.119.252
+  port: 50211
+  password: bwKo1u_r-UpjELxU0RFg2Wsaqm2OWpOXzk0-Ee65x8rgcbp87yOu3cPh6yFTi0dO
+  sni: 208.123.119.252
+  skip-cert-verify: true
+- name: shoc v6 Hy2·50211
+  type: hysteria2
+  server: 2607:a680:1:f055::ae5b
+  port: 50211
+  password: bwKo1u_r-UpjELxU0RFg2Wsaqm2OWpOXzk0-Ee65x8rgcbp87yOu3cPh6yFTi0dO
+  sni: 2607:a680:1:f055::ae5b
+  skip-cert-verify: true
+- name: shoc v4 Hy2·443
+  type: hysteria2
+  server: 208.123.119.252
+  port: 443
+  password: bwKo1u_r-UpjELxU0RFg2Wsaqm2OWpOXzk0-Ee65x8rgcbp87yOu3cPh6yFTi0dO
+  sni: 208.123.119.252
+  skip-cert-verify: true
+- name: shoc v6 Hy2·443
+  type: hysteria2
+  server: 2607:a680:1:f055::ae5b
+  port: 443
+  password: bwKo1u_r-UpjELxU0RFg2Wsaqm2OWpOXzk0-Ee65x8rgcbp87yOu3cPh6yFTi0dO
+  sni: 2607:a680:1:f055::ae5b
+  skip-cert-verify: true
+- name: debi v4 REALITY·48443
+  type: vless
+  server: 192.227.187.220
+  port: 48443
+  uuid: f718aaa5-1b4a-4f58-b762-99153f43e00b
+  flow: xtls-rprx-vision
+  udp: true
+  tls: true
+  servername: www.microsoft.com
+  client-fingerprint: chrome
+  reality-opts:
+    public-key: MxDK_HyZKXGUs669Dk0RHP5J1pMKHYe9-yL2640X4Hk
+    short-id: e3cee277ba3944d1
+- name: debi v6 REALITY·48443
+  type: vless
+  server: 2607:9d00:2000:3f2::43a9:7410
+  port: 48443
+  uuid: f718aaa5-1b4a-4f58-b762-99153f43e00b
+  flow: xtls-rprx-vision
+  udp: true
+  tls: true
+  servername: www.microsoft.com
+  client-fingerprint: chrome
+  reality-opts:
+    public-key: MxDK_HyZKXGUs669Dk0RHP5J1pMKHYe9-yL2640X4Hk
+    short-id: e3cee277ba3944d1
+- name: debi v4 Hy2·50211
+  type: hysteria2
+  server: 192.227.187.220
+  port: 50211
+  password: bwKo1u_r-UpjELxU0RFg2Wsaqm2OWpOXzk0-Ee65x8rgcbp87yOu3cPh6yFTi0dO
+  sni: 192.227.187.220
+  skip-cert-verify: true
+- name: debi v6 Hy2·50211
+  type: hysteria2
+  server: 2607:9d00:2000:3f2::43a9:7410
+  port: 50211
+  password: bwKo1u_r-UpjELxU0RFg2Wsaqm2OWpOXzk0-Ee65x8rgcbp87yOu3cPh6yFTi0dO
+  sni: 2607:9d00:2000:3f2::43a9:7410
+  skip-cert-verify: true
+- name: debi v4 Hy2·443
+  type: hysteria2
+  server: 192.227.187.220
+  port: 443
+  password: bwKo1u_r-UpjELxU0RFg2Wsaqm2OWpOXzk0-Ee65x8rgcbp87yOu3cPh6yFTi0dO
+  sni: 192.227.187.220
+  skip-cert-verify: true
+- name: debi v6 Hy2·443
+  type: hysteria2
+  server: 2607:9d00:2000:3f2::43a9:7410
+  port: 443
+  password: bwKo1u_r-UpjELxU0RFg2Wsaqm2OWpOXzk0-Ee65x8rgcbp87yOu3cPh6yFTi0dO
+  sni: 2607:9d00:2000:3f2::43a9:7410
+  skip-cert-verify: true
+- name: CDN WS·443
+  type: vless
+  server: cdn.zin7.de
+  port: 443
+  uuid: 5e056cd4-a9d5-412a-a98e-d472be4d4f7d
+  udp: true
+  tls: true
+  servername: cdn.zin7.de
+  client-fingerprint: chrome
+  alpn:
+  - http/1.1
+  network: ws
+  ws-opts:
+    path: /vless
+    headers:
+      Host: cdn.zin7.de
+- name: E·shoc转debi·48443
+  type: vless
+  server: 208.123.119.252
+  port: 48443
+  uuid: fa9ca1b8-28f0-4de7-89cd-22d7f09da7bb
+  flow: xtls-rprx-vision
+  udp: true
+  tls: true
+  servername: www.microsoft.com
+  client-fingerprint: chrome
+  reality-opts:
+    public-key: 21ki6NQMUbmtcljcjYaCK4T8b68T-Hy7k51FGXoMMxk
+    short-id: a11d0405ab360ea6
+- name: F·debi转shoc·48443
+  type: vless
+  server: 192.227.187.220
+  port: 48443
+  uuid: 694776c1-0aef-4520-9f2f-f40a8db25352
+  flow: xtls-rprx-vision
+  udp: true
+  tls: true
+  servername: www.microsoft.com
+  client-fingerprint: chrome
+  reality-opts:
+    public-key: MxDK_HyZKXGUs669Dk0RHP5J1pMKHYe9-yL2640X4Hk
+    short-id: e3cee277ba3944d1
+proxy-groups:
+- name: TEST
+  type: select
+  proxies:
+  - shoc v4 REALITY·48443
+  - shoc v6 REALITY·48443
+  - shoc v4 Hy2·50211
+  - shoc v6 Hy2·50211
+  - shoc v4 Hy2·443
+  - shoc v6 Hy2·443
+  - debi v4 REALITY·48443
+  - debi v6 REALITY·48443
+  - debi v4 Hy2·50211
+  - debi v6 Hy2·50211
+  - debi v4 Hy2·443
+  - debi v6 Hy2·443
+  - CDN WS·443
+  - E·shoc转debi·48443
+  - F·debi转shoc·48443
+rules:
+- MATCH,TEST

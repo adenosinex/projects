@@ -46,10 +46,120 @@ group references always use the renamed names. A chain proxy's
 dialer-proxy points at its relay node's RENAMED name in the YAML.
 """
 import copy
+import json
+import os
 
 import yaml
 
 GEN204 = "https://www.gstatic.com/generate_204"
+
+MANUAL_NODES_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "data", "manual_nodes.json")
+
+
+def _load_manual_nodes(main_yaml_name, main_speed,
+                       aux_yaml_name, aux_speed):
+    """Manual nodes from data/manual_nodes.json: full mihomo proxy
+    dicts appended to every converted YAML under a 家宽 group. An
+    entry with "dialer_via": "shoc" gets dialer-proxy set to the
+    fastest measured shoc node's YAML name across main+aux (chain:
+    client -> shoc -> manual node); an aux relay so chosen is
+    force-included (main nodes are always present). Returns
+    (proxies, names, needed_aux_relay_yaml_names). A missing or
+    invalid file means no manual nodes.
+    """
+    try:
+        with open(MANUAL_NODES_PATH, encoding="utf-8") as f:
+            entries = json.load(f)
+    except Exception:
+        return [], [], set()
+    if not isinstance(entries, list):
+        return [], [], set()
+    shoc_yaml = None
+    shoc_is_aux = False
+    best = 0.0
+    for tname, yname in list(main_yaml_name.items()) + list(aux_yaml_name.items()):
+        if "shoc" in tname.lower():
+            v = main_speed.get(tname) or aux_speed.get(tname) or 0
+            if v > best:
+                best, shoc_yaml = v, yname
+                shoc_is_aux = tname in aux_yaml_name and tname not in main_yaml_name
+    proxies, names, needed = [], [], set()
+    for e in entries:
+        if not isinstance(e, dict) or not e.get("name"):
+            continue
+        p = {k: v for k, v in e.items() if k != "dialer_via"}
+        if e.get("dialer_via") == "shoc" and shoc_yaml:
+            p["dialer-proxy"] = shoc_yaml
+            if shoc_is_aux:
+                needed.add(shoc_yaml)
+        proxies.append(p)
+        names.append(str(p["name"]))
+    return proxies, names, needed
+
+
+def _is_info_node(name):
+    """Traffic-info pseudo-nodes shipped by subscriptions (name
+    carries 已用/剩余 counters); never selectable exits."""
+    n = str(name or "")
+    return "流量信息" in n or ("已用" in n and "剩余" in n)
+
+
+OWN_EXTRA_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "data", "own_extra_subs.json")
+
+
+def _load_own_extra_nodes(main_yaml_name):
+    """Own nodes from sibling own subscriptions (data/own_extra_subs.json:
+    [{"sub_id": ..., "label": ...}]), merged into the template (vps)
+    subscription so all self-owned nodes live in one place. Reads the
+    parsed node lists data/subs/<sub_id>.json. Info nodes are dropped;
+    name collisions get a ·<label> suffix. Returns
+    (proxies, {label: [yaml names]}, [all yaml names]).
+    """
+    try:
+        with open(OWN_EXTRA_PATH, encoding="utf-8") as f:
+            conf = json.load(f)
+    except Exception:
+        return [], {}, []
+    if not isinstance(conf, list):
+        return [], {}, []
+    taken = set(main_yaml_name.values())
+    proxies, by_label, all_names = [], {}, []
+    base = os.path.dirname(os.path.abspath(__file__))
+    for item in conf:
+        if not isinstance(item, dict):
+            continue
+        sid, label = item.get("sub_id"), str(item.get("label") or sid or "")
+        if not sid:
+            continue
+        try:
+            with open(os.path.join(base, "data", "subs", sid + ".json"),
+                      encoding="utf-8") as f:
+                nodes = json.load(f)
+        except Exception:
+            continue
+        if not isinstance(nodes, list):
+            continue
+        names = []
+        for n in nodes:
+            if not isinstance(n, dict) or not n.get("name"):
+                continue
+            if _is_info_node(n.get("name")):
+                continue
+            p = dict(n)
+            nm = str(p["name"])
+            if nm in taken:
+                nm = nm + "·" + label
+                p["name"] = nm
+            taken.add(nm)
+            proxies.append(p)
+            names.append(nm)
+            all_names.append(nm)
+        if names:
+            by_label[label] = names
+    return proxies, by_label, all_names
+
 
 # The VPS subscription whose rules/DNS cleanse every other
 # subscription. The template sub itself is exempt (its own doc IS the
@@ -316,8 +426,7 @@ def _apply_template(template_doc, source_doc, main_deduped,
     # Members: [Auto] + other original groups + 精选 / 精选中继.
     other_orig = [g.get("name") for g in orig_groups
                   if g.get("name") not in (auto_name, "节点选择")]
-    sel_members = [auto_name] + other_orig
-    sel_members += [g["name"] for g in extra_groups]
+    sel_members = [auto_name] + [g["name"] for g in extra_groups] + other_orig
     sel_group = {"name": "节点选择", "type": "select",
                  "proxies": sel_members}
 
@@ -525,6 +634,28 @@ def build_yaml(main_nodes, aux_nodes, direct_results, chain_results,
     relay_proxies = [p for p in aux_renamed
                      if p["name"] in needed_relays]
 
+    # --- manual nodes (e.g. UR residential exit, 2026-12-07) ---------
+    # Appended via relay_proxies so all three output paths include
+    # them; the 家宽 group joins extra_groups below.
+    manual_proxies, manual_names, manual_relays = [], [], set()
+    if sub_id in _manual_sub_ids():
+        manual_proxies, manual_names, manual_relays = _load_manual_nodes(
+            main_yaml_name, main_speed, aux_yaml_name, aux_speed)
+    if manual_proxies:
+        have = {p["name"] for p in relay_proxies}
+        relay_proxies += [p for p in aux_renamed
+                          if p["name"] in manual_relays
+                          and p["name"] not in have]
+        relay_proxies += manual_proxies
+
+    # --- own extra nodes merged into the vps hub (2026-12-07) --------
+    own_extra_groups = {}
+    own_extra_names = []
+    if sub_id == TEMPLATE_SUB_ID:
+        own_proxies, own_extra_groups, own_extra_names = \
+            _load_own_extra_nodes(main_yaml_name)
+        relay_proxies += own_proxies
+
     # --- assemble -------------------------------------------------------
     # The 精选 / 精选中继 groups to append (same in both paths).
     extra_groups = []
@@ -536,6 +667,10 @@ def build_yaml(main_nodes, aux_nodes, direct_results, chain_results,
         extra_groups.append({"name": "精选中继", "type": "url-test",
                              "url": GEN204, "interval": 300, "tolerance": 50,
                              "proxies": chain_yaml_names})
+    if manual_names:
+        extra_groups.append({"name": "家宽", "type": "url-test",
+                             "url": GEN204, "interval": 300, "tolerance": 50,
+                             "proxies": manual_names})
 
     # Template cleansing: every subscription except the template sub
     # itself is rebuilt from the VPS template (only its own nodes and
@@ -569,7 +704,91 @@ def build_yaml(main_nodes, aux_nodes, direct_results, chain_results,
         for g in doc["proxy-groups"]:
             members = g.get("proxies") or []
             g["proxies"] = [main_yaml_name.get(m, m) for m in members]
-        doc["proxy-groups"] = list(doc["proxy-groups"]) + extra_groups
+        if sub_id == TEMPLATE_SUB_ID:
+            # Own-nodes hub cleanup (2026-12-07): the source 节点选择
+            # listed every node bare (39 members incl. info nodes).
+            # Rebuild a clean hierarchy: 节点选择 holds only groups;
+            # own nodes are centralised under 自有节点 (shoc / debi /
+            # merged own subs / protocol groups / 全部自有); info
+            # nodes move to a trailing 信息 group.
+            tested_set = {r["name"] for r in direct_results
+                          if r.get("role") == "main"}
+            real_yaml = [main_yaml_name[str(n.get("name", ""))]
+                         for n in main_deduped
+                         if not _is_info_node(n.get("name"))]
+            info_yaml = [main_yaml_name[str(n.get("name", ""))]
+                         for n in main_deduped
+                         if _is_info_node(n.get("name"))]
+            auto_members = [main_yaml_name[str(n.get("name", ""))]
+                            for n in main_deduped
+                            if str(n.get("name", "")) in tested_set
+                            and not _is_info_node(n.get("name"))]
+            proto_groups = [g for g in doc["proxy-groups"]
+                            if str(g.get("name", "")).startswith("选-")]
+            for g in proto_groups:
+                g["proxies"] = [m for m in (g.get("proxies") or [])
+                                if m in real_yaml]
+            proto_groups = [g for g in proto_groups if g.get("proxies")]
+            own_groups = []
+            for pref in ("shoc", "debi"):
+                members = [m for m in real_yaml
+                           if m.lower().startswith(pref)]
+                if members:
+                    own_groups.append({"name": pref, "type": "url-test",
+                                       "url": GEN204, "interval": 300,
+                                       "tolerance": 50, "proxies": members})
+            for label, names in own_extra_groups.items():
+                own_groups.append({"name": label, "type": "select",
+                                   "proxies": list(names)})
+            all_own = real_yaml + own_extra_names
+            own_groups.append({"name": "全部自有", "type": "select",
+                               "proxies": all_own})
+            own_members = ([g["name"] for g in own_groups
+                            if g["name"] != "全部自有"]
+                           + [g["name"] for g in proto_groups]
+                           + ["全部自有"])
+            extra_names = [g["name"] for g in extra_groups]
+            groups = [{"name": "节点选择", "type": "select",
+                       "proxies": ["Auto"] + extra_names + ["自有节点"]},
+                      {"name": "Auto", "type": "url-test", "url": GEN204,
+                       "interval": 300, "tolerance": 50,
+                       "proxies": auto_members}]
+            groups += extra_groups
+            groups.append({"name": "自有节点", "type": "select",
+                           "proxies": own_members})
+            groups += own_groups + proto_groups
+            existing = {g["name"] for g in groups}
+            for pname in RULE_GROUPS:
+                if pname not in existing:
+                    groups.append({"name": pname, "type": "select",
+                                   "proxies": ["节点选择"]})
+                    existing.add(pname)
+            if info_yaml:
+                groups.append({"name": "信息", "type": "select",
+                               "proxies": info_yaml})
+            # Safety net: groups referenced by rules must exist.
+            gnames = {g["name"] for g in groups}
+            for rule in (doc.get("rules") or []):
+                if not isinstance(rule, str):
+                    continue
+                parts = rule.split(",")
+                policy = parts[2] if len(parts) >= 3 else (
+                    parts[1] if len(parts) >= 2 else None)
+                if (policy and policy not in ("DIRECT", "REJECT")
+                        and policy not in gnames):
+                    groups.append({"name": policy, "type": "select",
+                                   "proxies": ["节点选择"]})
+                    gnames.add(policy)
+            doc["proxy-groups"] = groups
+        else:
+            doc["proxy-groups"] = list(doc["proxy-groups"]) + extra_groups
+            if manual_names:
+                for g in doc["proxy-groups"]:
+                    if g.get("name") == "节点选择":
+                        m = g.get("proxies") or []
+                        if "家宽" not in m:
+                            g["proxies"] = m + ["家宽"]
+                        break
         if any(g.get("name") == "节点选择" for g in doc["proxy-groups"]):
             doc["rules"] = _fix_google_rules(doc.get("rules"))
         text = yaml.safe_dump(doc, allow_unicode=True, sort_keys=False)
@@ -579,8 +798,201 @@ def build_yaml(main_nodes, aux_nodes, direct_results, chain_results,
     doc_proxies = list(main_renamed) + relay_proxies + chain_yaml_proxies
     groups = list(extra_groups)
     groups.append({"name": "全部节点", "type": "select",
-                   "proxies": [str(n.get("name", "")) for n in main_renamed]})
+                   "proxies": [str(n.get("name", "")) for n in main_renamed]
+                   + manual_names})
 
     doc = {"proxies": doc_proxies, "proxy-groups": groups}
     text = yaml.safe_dump(doc, allow_unicode=True, sort_keys=False)
+    return text, featured_rows, relay_featured_rows
+
+
+# ---------------------------------------------------------------------------
+# Simple subscriptions (2026-12-08 restructure): shoc / debi / own-nodes.
+# Flat structure: 节点选择 -> [Auto, 精选, 精选中继?, 家宽?]; dead nodes
+# (not in alive_names) are pruned from proxies and groups.
+# ---------------------------------------------------------------------------
+
+LAYOUT_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "data", "sub_layout.json")
+
+
+def _layout():
+    try:
+        with open(LAYOUT_PATH, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _manual_sub_ids():
+    return set(_layout().get("manual_subs") or [])
+
+
+def build_simple_yaml(main_nodes, aux_nodes, direct_results, chain_results,
+                      chain_proxies, template_doc=None, alive_names=None,
+                      manual=False, dialer_proxy=None):
+    """Returns (yaml_text, featured_rows, relay_featured_rows).
+
+    alive_names: set of main test-names currently connectable; nodes not
+    in the set are pruned. None = keep all.
+    manual: include manual nodes (UR residential) under a 家宽 group.
+    dialer_proxy: full proxy dict (already renamed) used as dialer-proxy
+    target for manual nodes with dialer_via=shoc; included in proxies.
+    """
+    aux_nodes = aux_nodes or []
+    chain_results = [r for r in (chain_results or []) if r is not None]
+    chain_proxies = chain_proxies or []
+    direct_results = [r for r in (direct_results or []) if r is not None]
+    alive = set(alive_names) if alive_names is not None else None
+
+    def is_alive(base):
+        return alive is None or base in alive
+
+    main_speed = {}
+    aux_speed = {}
+    for r in direct_results:
+        if r.get("role") == "main":
+            main_speed[r["name"]] = download_speed(r)
+        elif r.get("role") == "aux":
+            aux_speed[r["name"]] = download_speed(r)
+
+    main_renamed = []
+    main_yaml_name = {}
+    for n in dedupe_names(main_nodes):
+        base = str(n.get("name", ""))
+        if _is_info_node(base) or not is_alive(base):
+            continue
+        p = dict(n)
+        p["name"] = base + speed_suffix(main_speed.get(base))
+        main_renamed.append(p)
+        main_yaml_name[base] = p["name"]
+
+    aux_yaml_name = {}
+    aux_renamed_by_base = {}
+    for n in dedupe_names(aux_nodes):
+        base = str(n.get("name", ""))
+        p = dict(n)
+        p["name"] = base + speed_suffix(aux_speed.get(base))
+        aux_yaml_name[base] = p["name"]
+        aux_renamed_by_base[base] = p
+
+    featured = pick_top_by_speed(
+        [r for r in direct_results
+         if r.get("role") == "main" and is_alive(r["name"])], 3)
+    featured_names = [main_yaml_name[r["name"]] for r in featured
+                      if r["name"] in main_yaml_name]
+    featured_rows = [{
+        "name": main_yaml_name.get(r["name"], r["name"]),
+        "delay_ms": delay_ms(r),
+        "speed_bps": download_speed(r),
+        "speed_mb": round(download_speed(r) / 1_000_000, 1),
+    } for r in featured if r["name"] in main_yaml_name]
+
+    relay_pool = [r for r in chain_results
+                  if is_alive(r.get("exit", ""))]
+    relay_featured = pick_top_relay_chains(relay_pool, 3)
+    chain_by_name = {p["name"]: p for p in chain_proxies}
+    chain_yaml_proxies = []
+    chain_yaml_names = []
+    relay_featured_rows = []
+    needed_relays = set()
+    for r in relay_featured:
+        p = chain_by_name.get(r["name"])
+        if p is None:
+            continue
+        cp = dict(p)
+        cp["name"] = p["name"] + speed_suffix(download_speed(r))
+        relay_yname = aux_yaml_name.get(
+            p.get("dialer-proxy", ""),
+            main_yaml_name.get(p.get("dialer-proxy", ""),
+                               p.get("dialer-proxy", "")))
+        cp["dialer-proxy"] = relay_yname
+        chain_yaml_proxies.append(cp)
+        chain_yaml_names.append(cp["name"])
+        needed_relays.add(relay_yname)
+        relay_featured_rows.append({
+            "name": cp["name"],
+            "relay": r.get("relay", ""),
+            "exit": r.get("exit", ""),
+            "delay_ms": delay_ms(r),
+            "speed_bps": download_speed(r),
+            "speed_mb": round(download_speed(r) / 1_000_000, 1),
+        })
+    relay_proxies = [aux_renamed_by_base[b] for b in aux_renamed_by_base
+                     if aux_yaml_name[b] in needed_relays]
+
+    manual_proxies = []
+    manual_names = []
+    if manual and dialer_proxy is None:
+        # merged own-nodes sub: dialer is the fastest alive shoc node
+        # already inside this YAML (single-node rule)
+        best_base, best_sp = None, -1.0
+        for base, yname in main_yaml_name.items():
+            if "shoc" in base.lower():
+                sp = main_speed.get(base) or 0
+                if sp > best_sp:
+                    best_base, best_sp = base, sp
+        if best_base is not None:
+            dialer_proxy = {"name": main_yaml_name[best_base],
+                            "_in_main": True}
+    if manual:
+        try:
+            with open(MANUAL_NODES_PATH, encoding="utf-8") as f:
+                entries = json.load(f)
+        except Exception:
+            entries = []
+        for e in entries if isinstance(entries, list) else []:
+            if not isinstance(e, dict) or not e.get("name"):
+                continue
+            p = {k: v for k, v in e.items() if k != "dialer_via"}
+            if e.get("dialer_via") == "shoc" and dialer_proxy:
+                p["dialer-proxy"] = dialer_proxy["name"]
+            manual_proxies.append(p)
+            manual_names.append(str(p["name"]))
+
+    # FLAT output (user 2026-12-08: 不要分组，就一个列表): one sorted
+    # proxy list, one select group, rule policies remapped to it.
+    speed_by_yaml = {}
+    for base, yname in main_yaml_name.items():
+        speed_by_yaml[yname] = main_speed.get(base) or 0
+    chain_speed_by_yaml = {}
+    for r in relay_featured:
+        chain_speed_by_yaml[r["name"] + speed_suffix(
+            download_speed(r))] = download_speed(r)
+    ranked = sorted(
+        list(main_renamed) + list(chain_yaml_proxies),
+        key=lambda p: -(speed_by_yaml.get(p["name"])
+                        or chain_speed_by_yaml.get(p["name"]) or 0))
+    proxies = ranked + list(manual_proxies)
+    if dialer_proxy and manual_names and not dialer_proxy.get("_in_main"):
+        proxies.append(dialer_proxy)
+    proxies += relay_proxies
+
+    if isinstance(template_doc, dict) and template_doc:
+        doc = copy.deepcopy(template_doc)
+    else:
+        doc = {}
+    doc["proxies"] = proxies
+    doc["proxy-groups"] = [{
+        "name": "节点选择", "type": "select",
+        "proxies": [p["name"] for p in proxies] + ["DIRECT"],
+    }]
+    if doc.get("rules"):
+        fixed = _fix_google_rules(doc["rules"])
+        remapped = []
+        for rule in fixed:
+            if not isinstance(rule, str):
+                remapped.append(rule)
+                continue
+            parts = rule.split(",")
+            if len(parts) >= 3:
+                if parts[2] not in ("DIRECT", "REJECT"):
+                    parts[2] = "节点选择"
+            elif len(parts) == 2 and parts[0] == "MATCH":
+                parts[1] = "节点选择"
+            remapped.append(",".join(parts))
+        doc["rules"] = remapped
+    text = yaml.safe_dump(doc, allow_unicode=True, sort_keys=False,
+                          width=10 ** 9)
     return text, featured_rows, relay_featured_rows

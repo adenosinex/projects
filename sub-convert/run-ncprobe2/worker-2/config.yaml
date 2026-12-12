@@ -1,0 +1,42 @@
+mixed-port: 18112
+allow-lan: false
+bind-address: 127.0.0.1
+mode: rule
+log-level: warning
+ipv6: true
+external-controller: 127.0.0.1:19312
+unified-delay: true
+proxies:
+- name: nc v4 26mb
+  type: trojan
+  server: 154.201.73.226
+  port: 55265
+  password: npAuxO_ujG7DrTB0cvGeXQ
+  sni: 154.201.73.226
+  skip-cert-verify: true
+- name: nc v4 27mb·55265
+  type: vmess
+  server: 154.201.73.226
+  port: 55265
+  uuid: f7ea43c9-3c49-484d-9f8d-b23015022967
+  alterId: 0
+  cipher: auto
+  tls: true
+  servername: 154.201.73.226
+  skip-cert-verify: true
+- name: nc v4 27mb·41674
+  type: ss
+  server: 154.201.73.226
+  port: 41674
+  cipher: 2022-blake3-aes-128-gcm
+  password: iuLvu9vdfJPUf3THbUnuag==
+  udp: true
+proxy-groups:
+- name: TEST
+  type: select
+  proxies:
+  - nc v4 26mb
+  - nc v4 27mb·55265
+  - nc v4 27mb·41674
+rules:
+- MATCH,TEST

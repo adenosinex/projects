@@ -29,6 +29,7 @@ Binds 127.0.0.1:18937 only. The management UI is gated by cpl.zin7.de
 login (nginx auth_request); /s/<token>.yaml is served WITHOUT login so
 FlClash can fetch it directly.
 """
+import json
 import logging
 import os
 import threading
@@ -46,6 +47,7 @@ import runner
 import store
 
 BASE = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 RUN_DIR = os.path.join(BASE, "run")
 LOG_PATH = os.path.join(BASE, "app.log")
 logging.basicConfig(
@@ -151,7 +153,116 @@ def _public_meta(meta):
         "aux_sub_id": aux_id,
         "aux_name": aux_meta.get("name", "") if aux_meta else "",
         "convert_ready": os.path.exists(store.converted_path(meta["id"])),
+        "role": meta.get("role") or _default_role(meta["id"]),
+        "simple": bool(meta.get("simple")),
+        "manual": bool(meta.get("manual")),
+        "conn": _conn_summary(meta["id"]),
     }
+
+
+def _conn_summary(sub_id):
+    """Connectivity watch summary: alive/total + last check time."""
+    try:
+        with open(os.path.join(BASE_DIR, "data", "connectivity.json"),
+                  encoding="utf-8") as f:
+            state = json.load(f)
+    except Exception:
+        return None
+    pref = sub_id + ":"
+    ents = [v for k, v in state.items() if k.startswith(pref)]
+    if not ents:
+        return None
+    alive = sum(1 for v in ents if (v.get("fails") or 0) < 2)
+    last = max((v.get("last_check") or "" for v in ents), default="")
+    return {"alive": alive, "total": len(ents), "last_check": last}
+
+
+_ROLE_DEFAULTS = {
+    "419387b4d5dc": "main",      # vps hub
+    "585aeaa73d6c": "internal",  # nc
+    "5d302f94d20c": "internal",  # Mac-VLESS
+    "cb6097a25303": "internal",  # Huawei-VLESS
+    "54721f0b5325": "dead",      # vyy (dead since 2026-11-17)
+}
+
+
+def _default_role(sub_id):
+    return _ROLE_DEFAULTS.get(sub_id, "airport")
+
+
+def _update_conn_state(sub_id, direct_results):
+    """Fold a manual test's direct results into connectivity state."""
+    path = os.path.join(BASE_DIR, "data", "connectivity.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            state = json.load(f)
+    except Exception:
+        state = {}
+    now = store.now_iso()
+    for r in direct_results or []:
+        if r.get("role") != "main":
+            continue
+        k = f"{sub_id}:{r.get('name')}"
+        ent = state.get(k, {"fails": 0})
+        if r.get("status") in ("ok", "slow"):
+            ent["fails"] = 0
+            ent["traffic_dead"] = False
+        elif (r.get("delay") or {}).get("alive"):
+            # connects at delay level but no real traffic passed:
+            # treat as unusable until a manual test clears it
+            ent["traffic_dead"] = True
+            ent["last_ok"] = now
+            d = (r.get("delay") or {}).get("time_s")
+            if isinstance(d, (int, float)) and d > 0:
+                ent["delay_ms"] = int(d * 1000)
+        else:
+            ent["fails"] = ent.get("fails", 0) + 1
+        ent["last_check"] = now
+        state[k] = ent
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _fastest_shoc_dialer(current_sub_id, current_direct):
+    """Fastest connectable shoc proxy dict (renamed) for 家宽 dialer."""
+    try:
+        with open(os.path.join(BASE_DIR, "data", "sub_layout.json"),
+                  encoding="utf-8") as f:
+            layout = json.load(f)
+        shoc_id = layout.get("vps_sub")
+    except Exception:
+        return None
+    if not shoc_id:
+        return None
+    speeds = {}
+    if current_sub_id == shoc_id:
+        for r in current_direct or []:
+            if r.get("role") == "main" and r.get("status") in ("ok", "slow"):
+                speeds[r["name"]] = converter.download_speed(r)
+    else:
+        smeta = store.get_sub_meta(shoc_id) or {}
+        for r in smeta.get("last_results") or []:
+            if r.get("kind") != "chain" and r.get("status") in ("ok", "slow"):
+                speeds[r.get("name")] = r.get("download_bps") or 0
+    best, best_sp = None, -1
+    for n in store.get_sub_nodes(shoc_id) or []:
+        name = str(n.get("name", ""))
+        sp = speeds.get(name)
+        if sp is None:
+            continue
+        if sp > best_sp:
+            best, best_sp = n, sp
+    if best is None:
+        return None
+    p = dict(best)
+    p["name"] = str(best["name"]) + converter.speed_suffix(
+        best_sp if best_sp > 0 else None)
+    return p
 
 
 def _speed_of(result):
@@ -206,19 +317,45 @@ def run_test_for_sub(sub_id, workers=10):
     # converter falls back to the sub's own doc — never break an
     # existing subscription.
     template_doc = None
-    if sub_id != converter.TEMPLATE_SUB_ID:
-        try:
+    try:
+        traw = None
+        tpath = os.path.join(BASE_DIR, "data", "template_raw.yaml")
+        if os.path.exists(tpath):
+            with open(tpath, encoding="utf-8") as f:
+                traw = f.read()
+        if not traw and sub_id != converter.TEMPLATE_SUB_ID:
             traw = store.get_sub_raw(converter.TEMPLATE_SUB_ID)
-            if traw:
-                template_doc = subparser.extract_yaml_doc(traw)
-        except Exception:
-            template_doc = None
+        if traw:
+            template_doc = subparser.extract_yaml_doc(traw)
+    except Exception:
+        template_doc = None
     # Build the YAML from the FULL node lists (including info nodes, so
     # original group references never dangle); only tested nodes carry a
     # speed suffix.
-    text, featured_rows, relay_rows = converter.build_yaml(
-        nodes, aux_all, direct, chains, chain_proxies,
-        source_doc=source_doc, template_doc=template_doc, sub_id=sub_id)
+    # persist chain proxies so the connectivity watch can rebuild
+    # relay groups without a new speed test
+    try:
+        with open(os.path.join(BASE_DIR, "data",
+                               f"chains_{sub_id}.json"),
+                  "w", encoding="utf-8") as f:
+            json.dump(chain_proxies, f, ensure_ascii=False)
+    except Exception:
+        pass
+    if meta.get("simple"):
+        alive = {r["name"] for r in direct
+                 if r.get("role") == "main"
+                 and r.get("status") in ("ok", "slow")}
+        _update_conn_state(sub_id, direct)
+        dialer = _fastest_shoc_dialer(sub_id, direct) \
+            if meta.get("manual") else None
+        text, featured_rows, relay_rows = converter.build_simple_yaml(
+            real, aux_nodes, direct, chains, chain_proxies,
+            template_doc=template_doc, alive_names=alive,
+            manual=bool(meta.get("manual")), dialer_proxy=dialer)
+    else:
+        text, featured_rows, relay_rows = converter.build_yaml(
+            nodes, aux_all, direct, chains, chain_proxies,
+            source_doc=source_doc, template_doc=template_doc, sub_id=sub_id)
     with open(store.converted_path(sub_id), "w", encoding="utf-8") as f:
         f.write(text)
     ok = sum(1 for r in direct if r.get("status") in ("ok", "slow"))
@@ -359,6 +496,20 @@ def list_subscriptions():
 def delete_subscription(sub_id: str):
     store.delete_sub(sub_id)
     return {"ok": True}
+
+
+class RoleBody(BaseModel):
+    role: str = "airport"
+
+
+@app.post("/api/subscriptions/{sub_id}/role")
+def set_role(sub_id: str, body: RoleBody):
+    if body.role not in ("main", "airport", "internal", "dead"):
+        raise HTTPException(400, "invalid role")
+    if store.get_sub_meta(sub_id) is None:
+        raise HTTPException(404, "subscription not found")
+    store.update_sub_meta(sub_id, role=body.role)
+    return _public_meta(store.get_sub_meta(sub_id))
 
 
 class AuxBody(BaseModel):

@@ -77,6 +77,7 @@ SERVICES = [
     ("系统与家居", "Status 状态面板", "https://status.mac.zin7.de/", "路由器和设备状态"),
     ("系统与家居", "路况监测", "/traffic/", "指定路段/路线拥堵监测：实时状态、今日曲线、历史与热力图"),
     ("系统与家居", "青龙面板", "https://ql.zin7.de/", "定时任务管理：签到脚本、环境变量、日志"),
+    ("系统与家居", "obs-gw 文件存储", "/service/obs-gw 文件存储", "华为云 OBS 文件服务：直传上传、hwd 中转下载、zip 内按需取文件；详情页有调用方法与 token"),
 ]
 
 # mac-compute per-project token links (same scopes as mac-compute's
@@ -170,6 +171,13 @@ def auth_check(request: Request):
 
 
 
+def _obs_token():
+    try:
+        return open("/Users/zin/obs-gw-token.txt").read().strip()
+    except Exception:
+        return ""
+
+
 def _ping_token():
     """Current ping-test token (read at render time, so a regeneration
     updates the nav link automatically)."""
@@ -260,6 +268,72 @@ def service_detail(name: str, request: Request):
                     % (link, link))
         else:
             body = '<p>还没有生成这个服务的订阅链接：先打开一次 /dji/（会自动生成）。</p>'
+    elif n == "obs-gw 文件存储":
+        tok = _obs_token()
+        console = "https://139.9.100.221:9443/"
+        import json as _json, html as _html
+        def _btn(snippet, label):
+            return '<button onclick="copyLink(%s,this)">%s</button>' % (_html.escape(_json.dumps(snippet), quote=True), label)
+        base_pub = "https://139.9.100.221:9443"
+        base_ts = "http://100.94.191.11:18986"
+        curl_snip = (
+            "# obs-gw 调用示例（公网 IP）\n"
+            "TOKEN=" + tok + "\n"
+            "# 列表\n"
+            "curl -H \"Authorization: Bearer $TOKEN\" \"" + base_pub + "/api/list?prefix=\"\n"
+            "# 下载（支持断点续传）\n"
+            "curl -H \"Authorization: Bearer $TOKEN\" -o file.bin \"" + base_pub + "/files/路径/file.bin\"\n"
+            "# zip 内文件清单\n"
+            "curl -H \"Authorization: Bearer $TOKEN\" \"" + base_pub + "/files/包.zip?zip=list\"\n"
+            "# 取 zip 内单个文件\n"
+            "curl -H \"Authorization: Bearer $TOKEN\" -o out.bin \"" + base_pub + "/files/包.zip?zip=entry&name=内部/路径.bin\"\n"
+            "# 上传：先拿直传链接，再 PUT 文件（>64MB 分片见 Python 示例）\n"
+            "curl -X POST -H \"Authorization: Bearer $TOKEN\" -H \"Content-Type: application/json\" -d '{\"path\":\"目录/file.bin\",\"size\":12345}' " + base_pub + "/api/upload-link\n"
+            "# 分享链接（免 token，ttl 秒）\n"
+            "curl -X POST -H \"Authorization: Bearer $TOKEN\" -H \"Content-Type: application/json\" -d '{\"path\":\"目录/file.bin\",\"ttl\":86400}' " + base_pub + "/api/share-link\n"
+        )
+        py_snip = (
+            "import json, urllib.request\n"
+            "BASE = \"" + base_pub + "\"  \n"
+            "TOKEN = \"" + tok + "\"\n"
+            "H = {\"Authorization\": \"Bearer \" + TOKEN, \"Content-Type\": \"application/json\"}\n"
+            "def call(method, path, body=None, raw=False):\n"
+            "    data = json.dumps(body).encode() if body is not None else None\n"
+            "    req = urllib.request.Request(BASE + path, data=data, method=method)\n"
+            "    for k, v in H.items(): req.add_header(k, v)\n"
+            "    with urllib.request.urlopen(req, timeout=180) as r:\n"
+            "        b = r.read(); return b if raw else json.loads(b)\n"
+            "# 上传\n"
+            "payload = open(\"file.bin\", \"rb\").read()\n"
+            "r = call(\"POST\", \"/api/upload-link\", {\"path\": \"目录/file.bin\", \"size\": len(payload)})\n"
+            "if r[\"mode\"] == \"single\":\n"
+            "    urllib.request.urlopen(urllib.request.Request(r[\"url\"], data=payload, method=\"PUT\")).read()\n"
+            "else:\n"
+            "    parts = []\n"
+            "    for i, u in enumerate(r[\"urls\"]):\n"
+            "        chunk = payload[i*r[\"part_size\"]:(i+1)*r[\"part_size\"]]\n"
+            "        resp = urllib.request.urlopen(urllib.request.Request(u, data=chunk, method=\"PUT\"))\n"
+            "        parts.append({\"part_number\": i+1, \"etag\": resp.headers[\"ETag\"].strip(chr(34))})\n"
+            "    call(\"POST\", \"/api/upload-complete\", {\"path\": \"目录/file.bin\", \"upload_id\": r[\"upload_id\"], \"parts\": parts})\n"
+            "# 下载 / zip 取文件\n"
+            "data = call(\"GET\", \"/files/目录/file.bin\", raw=True)\n"
+            "entries = call(\"GET\", \"/files/包.zip?zip=list\")\n"
+            "one = call(\"GET\", \"/files/包.zip?zip=entry&name=内部/路径.bin\", raw=True)\n"
+        )
+        body = (
+            '<h2>服务说明</h2>'
+            '<p>华为云 OBS（桶 zin7-files，单 AZ）文件服务。上传由客户端直传 OBS；下载经 hwd 中转（OBS 内网拉取免费，公网出流量走 Flexus 100GB/周期流量包，2Mbps 上限）。支持 zip 内按需取单个文件（不下载整个包）、Range 断点续传、分享链接。每日下载上限 16GB，触发后在 hwd 执行 obs-gw-resume 恢复。</p>'
+            '<div class="card"><b>访问地址</b>'
+            '<p>公网 IP（HTTPS）：<code>' + base_pub + '/</code>' + _btn(base_pub + "/", "复制") + '</p>'
+            '<p>仅 HTTPS 访问（HTTP 已关闭）；Tailscale 内也用上面的公网 IP HTTPS 地址。</p>'
+            '<p>hwd 仅支持 IP 访问（域名不可用）：公网走 IP HTTPS，内网走 Tailscale。</p></div>'
+            '<div class="card"><b>访问令牌 token</b><p>API 请求头 Authorization: Bearer &lt;token&gt;；网页登录也用它。token 就是凭证，别公开贴出去。</p>'
+            '<code>' + tok + '</code>' + _btn(tok, "复制 token") + '</div>'
+            '<div class="card"><b>调用方法（curl）</b><p>列表、下载、zip 取文件、上传链接、分享链接。</p>'
+            + _btn(curl_snip, "一键复制 curl 示例") + '</div>'
+            '<div class="card"><b>调用方法（Python）</b><p>含分片上传完整流程。</p>'
+            + _btn(py_snip, "一键复制 Python 示例") + '</div>'
+        )
     else:
         body = '<p>这个服务还没有订阅链接。</p>'
     html = (SERVICE_DETAIL_HTML.replace("__NAME__", n)
@@ -335,6 +409,7 @@ async def upload_files(request: Request, files: list[UploadFile] = File(...)):
 
 BOOKS_DIR = "/Users/zin/book-texts/pdf"
 BOOK_TITLES = {
+    "weber-economy-and-society.pdf": "经济与社会（韦伯）— 分卷构建（上卷文字层 + 下卷 OCR）",
     "posner-economic-analysis-of-law-9e.pdf": "Economic Analysis of Law, 9th ed. (Posner) — EPUB 直转",
     "ostrom-governing-the-commons.pdf": "Governing the Commons (Ostrom) — OCR 文字层",
     "barnard-functions-of-the-executive.pdf": "The Functions of the Executive (Barnard) — OCR 文字层",
@@ -342,6 +417,17 @@ BOOK_TITLES = {
     "yanbuke-pinwei-yu-zhiwei.pdf": "品位与职位：秦汉魏晋南北朝官阶制度研究（阎步克）— EPUB 直转",
     "zhoulian-zhuanxing-zhong-de-difang-zhengfu.pdf": "转型中的地方政府：官员激励与治理（周黎安）— EPUB 直转",
     "qutongzu-law-and-society.pdf": "中国法律与中国社会（瞿同祖）— EPUB 直转",
+    "freud-interpreting-dreams.pdf": "梦的解析（弗洛伊德）— EPUB 直转",
+    "durkheim-suicide.pdf": "自杀论（涂尔干）— EPUB 直转",
+    "durkheim-division-of-labor.pdf": "社会分工论（涂尔干）— EPUB 直转",
+    "hayek-road-to-serfdom.pdf": "通往奴役之路（哈耶克）— EPUB 直转",
+    "brooks-mythical-man-month.pdf": "人月神话（二十周年纪念版，布鲁克斯）— EPUB 直转",
+    "li-zhihui-large-website-architecture.pdf": "大型网站技术架构：核心原理与案例分析（李智慧）— EPUB 直转",
+    "kleppmann-ddia.pdf": "数据密集型应用系统设计（Kleppmann）— EPUB 直转",
+    "system-design-interview-guide.pdf": "系统设计面试的行家指南（OpenDocCN 译本）— EPUB 直转",
+    "petzold-code.pdf": "编码：隐匿在计算机软硬件背后的语言（佩措尔德）— EPUB 直转",
+    "tone-network-how-it-works.pdf": "网络是怎样连接的（户根勤）— EPUB 直转",
+    "li-yunhua-from-zero-architecture.pdf": "从零开始学架构：照着做，你也能成为架构师（李运华）— 扫描件本地 OCR",
 }
 
 
@@ -352,7 +438,7 @@ def books_page(request: Request):
     import os as _os
     _os.makedirs(BOOKS_DIR, exist_ok=True)
     rows = []
-    for f in sorted(_os.listdir(BOOKS_DIR)):
+    for f in sorted(_os.listdir(BOOKS_DIR), key=lambda x: _os.path.getmtime(_os.path.join(BOOKS_DIR, x)), reverse=True):
         if not f.endswith(".pdf"):
             continue
         size = _os.path.getsize(_os.path.join(BOOKS_DIR, f)) / 1048576

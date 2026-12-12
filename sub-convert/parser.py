@@ -148,7 +148,7 @@ def _parse_url_link(link):
             if params.get("fp"):
                 node["client-fingerprint"] = params["fp"]
             node["reality-opts"] = {
-                "public-key": params.get("pb", ""),
+                "public-key": params.get("pbk") or params.get("pb", ""),
                 "short-id": params.get("sid", ""),
             }
         return node
