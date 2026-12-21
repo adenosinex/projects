@@ -288,6 +288,11 @@ def main():
             log(f"{meta.get('name')}: alive {a}/{t}"
                 + (f" pruned={sorted(pruned)}" if pruned else "")
                 + (f" restored={sorted(restored)}" if restored else ""))
+        try:
+            import relay_probe
+            relay_probe.maybe_run(layout, state, delay_test_all)
+        except Exception as e:
+            log("relay pool automation failed:", e)
         save_state(state)
     log("cycle done")
 

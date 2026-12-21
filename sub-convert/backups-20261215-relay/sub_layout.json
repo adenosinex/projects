@@ -1,0 +1,13 @@
+{
+ "own_sub": "5c0e53112447",
+ "manual_subs": [
+  "5c0e53112447"
+ ],
+ "vps_source_url": "https://debi.zin7.de/sub/50bd8604b591d83b43075930a5b2829e.yaml",
+ "own_sources": [
+  "/Users/zin/sub-convert/data/own_sources/mac.txt",
+  "/Users/zin/sub-convert/data/own_sources/huawei.txt",
+  "/Users/zin/sub-convert/data/own_sources/nc.txt"
+ ],
+ "vps_sub": "1a89b6cc2e3a"
+}

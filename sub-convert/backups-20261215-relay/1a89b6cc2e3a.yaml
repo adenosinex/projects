@@ -1,0 +1,186 @@
+mixed-port: 42381
+allow-lan: false
+mode: rule
+log-level: info
+dns:
+  enable: true
+  ipv6: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+  - '*.lan'
+  - localhost
+  - '*.ntp.org'
+  - '*.pool.ntp.org'
+  - time.*.com
+  - time.*.gov
+  - time.*.apple.com
+  - stun.*.*
+  - stun.*.*.*
+  - +.su7.dpdns.org
+  - +.zin7.de
+  respect-rules: true
+  proxy-server-nameserver:
+  - https://223.5.5.5/dns-query
+  nameserver:
+  - https://223.5.5.5/dns-query
+  - https://1.12.12.12/dns-query
+  direct-nameserver:
+  - https://223.5.5.5/dns-query
+  fallback:
+  - https://8.8.8.8/dns-query#RULES
+  - https://1.1.1.1/dns-query#RULES
+  fallback-filter:
+    geoip: true
+    geoip-code: CN
+    ipcidr:
+    - 240.0.0.0/4
+proxies:
+- name: debi v6 REALITY·48443
+  type: vless
+  server: 2607:9d00:2000:3f2::43a9:7410
+  port: 48443
+  uuid: 958a1cb5-023c-42f6-bc4e-3d21008edcea
+  flow: xtls-rprx-vision
+  udp: true
+  tls: true
+  servername: www.microsoft.com
+  client-fingerprint: chrome
+  reality-opts:
+    public-key: MxDK_HyZKXGUs669Dk0RHP5J1pMKHYe9-yL2640X4Hk
+    short-id: e3cee277ba3944d1
+geox-url:
+  geoip: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb
+  geosite: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.metadb
+proxy-groups:
+- name: 节点选择
+  type: select
+  proxies:
+  - debi v6 REALITY·48443
+  - DIRECT
+rule-providers:
+  reject:
+    type: http
+    behavior: domain
+    url: https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/reject.txt
+    path: ./ruleset/reject.yaml
+    interval: 86400
+    proxy: 节点选择
+  cn-domain:
+    type: http
+    behavior: classical
+    url: https://cdn.jsdelivr.net/gh/ACL4SSR/ACL4SSR@master/Clash/ChinaDomain.list
+    path: ./ruleset/cn-domain.yaml
+    interval: 86400
+    proxy: 节点选择
+  proxy-domains:
+    type: http
+    behavior: domain
+    url: https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/proxy.txt
+    path: ./ruleset/proxy-domains.yaml
+    interval: 86400
+    proxy: 节点选择
+  claude:
+    type: http
+    behavior: classical
+    url: https://gh-proxy.com/raw.githubusercontent.com/blackmatrix7/ios_rule_script/refs/heads/master/rule/Clash/Claude/Claude.list
+    path: ./ruleset/claude.yaml
+    interval: 86400
+    proxy: 节点选择
+  gemini:
+    type: http
+    behavior: classical
+    url: https://gh-proxy.com/raw.githubusercontent.com/blackmatrix7/ios_rule_script/refs/heads/master/rule/Clash/Gemini/Gemini.list
+    path: ./ruleset/gemini.yaml
+    interval: 86400
+    proxy: 节点选择
+rules:
+- DOMAIN-SUFFIX,local,DIRECT
+- DOMAIN-SUFFIX,localhost,DIRECT
+- IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+- IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+- IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+- IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+- IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
+- IP-CIDR,224.0.0.0/4,DIRECT,no-resolve
+- IP-CIDR6,::1/128,DIRECT,no-resolve
+- IP-CIDR6,fc00::/7,DIRECT,no-resolve
+- IP-CIDR6,fe80::/10,DIRECT,no-resolve
+- RULE-SET,reject,REJECT
+- GEOSITE,category-ads-all,REJECT
+- DOMAIN-SUFFIX,su7.dpdns.org,DIRECT
+- DOMAIN-SUFFIX,zin7.de,DIRECT
+- DOMAIN-SUFFIX,dedirock.com,DIRECT
+- GEOSITE,openai,节点选择
+- DOMAIN-SUFFIX,openai.com,节点选择
+- RULE-SET,claude,节点选择
+- DOMAIN-SUFFIX,anthropic.com,节点选择
+- DOMAIN-SUFFIX,claude.ai,节点选择
+- RULE-SET,gemini,节点选择
+- DOMAIN-SUFFIX,gemini.google.com,节点选择
+- DOMAIN-SUFFIX,aistudio.google.com,节点选择
+- DOMAIN-SUFFIX,generativelanguage.googleapis.com,节点选择
+- DOMAIN-SUFFIX,grok.com,节点选择
+- DOMAIN-SUFFIX,x.ai,节点选择
+- DOMAIN-SUFFIX,perplexity.ai,节点选择
+- DOMAIN-SUFFIX,deepseek.com,节点选择
+- DOMAIN-SUFFIX,copilot.microsoft.com,节点选择
+- DOMAIN-SUFFIX,githubcopilot.com,节点选择
+- GEOSITE,netflix,节点选择
+- GEOSITE,disney,节点选择
+- GEOSITE,youtube,节点选择
+- GEOSITE,spotify,节点选择
+- GEOSITE,tiktok,节点选择
+- DOMAIN-SUFFIX,tiktokv.com,节点选择
+- DOMAIN-SUFFIX,tiktokcdn.com,节点选择
+- GEOSITE,telegram,节点选择
+- IP-CIDR,91.108.4.0/22,节点选择,no-resolve
+- IP-CIDR,91.108.8.0/21,节点选择,no-resolve
+- IP-CIDR,91.108.16.0/22,节点选择,no-resolve
+- IP-CIDR,91.108.56.0/22,节点选择,no-resolve
+- IP-CIDR,149.154.160.0/20,节点选择,no-resolve
+- IP-CIDR6,2001:67c:4e8::/48,节点选择,no-resolve
+- IP-CIDR6,2001:b28:f23d::/48,节点选择,no-resolve
+- IP-CIDR6,2001:b28:f23f::/48,节点选择,no-resolve
+- GEOSITE,twitter,节点选择
+- GEOSITE,instagram,节点选择
+- GEOSITE,facebook,节点选择
+- DOMAIN-SUFFIX,whatsapp.com,节点选择
+- DOMAIN-SUFFIX,whatsapp.net,节点选择
+- DOMAIN-SUFFIX,apple.com.cn,DIRECT
+- DOMAIN-SUFFIX,icloud.com.cn,DIRECT
+- GEOSITE,github,节点选择
+- DOMAIN-SUFFIX,googleapis.cn,节点选择
+- DOMAIN-SUFFIX,gstatic.cn,节点选择
+- DOMAIN-SUFFIX,google.cn,节点选择
+- DOMAIN-SUFFIX,google.com.hk,节点选择
+- DOMAIN-SUFFIX,googleapis.com,节点选择
+- DOMAIN-SUFFIX,gstatic.com,节点选择
+- DOMAIN-SUFFIX,google.com,节点选择
+- DOMAIN-SUFFIX,googleusercontent.com,节点选择
+- DOMAIN-SUFFIX,googlevideo.com,节点选择
+- DOMAIN-SUFFIX,ytimg.com,节点选择
+- DOMAIN-SUFFIX,ggpht.com,节点选择
+- DOMAIN-SUFFIX,recaptcha.net,节点选择
+- DOMAIN-SUFFIX,google.dev,节点选择
+- DOMAIN-SUFFIX,google.net,节点选择
+- DOMAIN-SUFFIX,g.co,节点选择
+- DOMAIN-SUFFIX,antigravity.google,节点选择
+- DOMAIN,google-ohttp-relay-safebrowsing.fastly-edge.com,节点选择
+- GEOSITE,google,节点选择
+- GEOSITE,microsoft,节点选择
+- GEOSITE,apple,节点选择
+- GEOSITE,cloudflare,节点选择
+- GEOSITE,steam,节点选择
+- DOMAIN-SUFFIX,speedtest.net,节点选择
+- PROCESS-NAME,qBittorrent,DIRECT
+- PROCESS-NAME,Transmission,DIRECT
+- PROCESS-NAME,aria2c,DIRECT
+- PROCESS-NAME,Thunder,DIRECT
+- RULE-SET,proxy-domains,节点选择
+- GEOSITE,cn,DIRECT
+- RULE-SET,cn-domain,DIRECT
+- DOMAIN-SUFFIX,cn,DIRECT
+- GEOIP,CN,DIRECT,no-resolve
+- GEOSITE,category-porn,REJECT
+- MATCH,节点选择
