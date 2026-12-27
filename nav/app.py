@@ -62,6 +62,7 @@ def current_user(request):
 SERVICES = [
     # (分类, 名称, 链接, 说明)
     ("知识与书籍", "书籍 PDF 处理", "/books", "上传书籍源文件（EPUB/PDF）→ 处理生成文字层 PDF 电子版，直接下载"),
+    ("知识与书籍", "docs 笔记问答", "/docs-ask/", "非 personal 全量 1624 篇语义检索/问答：智能搜索(BGE)/快速问答(4B)/深度研究(9B)，中国范围可过滤，引用带原文预览；personal 未建索引"),
     ("知识与书籍", "知乎提取", "/zhihu/", "知乎文章/回答提取 + YouTube/Bilibili 视频转文字"),
     ("知识与书籍", "TeleAI 生成", "/teleai/", "TeleAI 文本生成：本地内核转发，令牌 API 调用，积分基准 24 任务=220 分"),
     ("代理与网络", "proxy-test 代理测试", "/proxy-test/", "订阅节点测试：直连 / 中继、速度对比"),
