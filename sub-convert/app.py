@@ -41,6 +41,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import convert as converter
+import relay_guard
 import featured_watch as _fw
 import parser as subparser
 import runner
@@ -298,6 +299,18 @@ def run_test_for_sub(sub_id, workers=10):
             aux_nodes = subparser.filter_real_nodes(aux_all)
     log.info("test sub %s: %d main nodes, %d aux nodes, %d workers",
              sub_id, len(real), len(aux_nodes), workers)
+    # P0 relay guard (2026-11-13 incident, deployed 2026-12-28):
+    # aux attached but zero usable nodes => chains were never tested;
+    # that must not overwrite the last good featured_relay with [].
+    aux_missing = bool(aux_id) and not aux_nodes
+    prev_relay_rows = meta.get("featured_relay") or []
+    relay_preserved = bool(aux_missing and prev_relay_rows)
+    if aux_missing:
+        log.warning("test sub %s: aux %s yielded 0 usable nodes; %s",
+                    sub_id, aux_id,
+                    f"preserving previous featured_relay "
+                    f"({len(prev_relay_rows)} chains)" if relay_preserved
+                    else "no previous featured_relay to preserve")
     direct, chains, chain_proxies = runner.run_convert_flow(
         RUN_DIR, real, aux_nodes, progress_cb=_progress_cb,
         max_workers=workers)
@@ -356,6 +369,20 @@ def run_test_for_sub(sub_id, workers=10):
         text, featured_rows, relay_rows = converter.build_yaml(
             nodes, aux_all, direct, chains, chain_proxies,
             source_doc=source_doc, template_doc=template_doc, sub_id=sub_id)
+    if relay_preserved:
+        try:
+            with open(store.converted_path(sub_id), encoding="utf-8") as f:
+                prev_yaml_text = f.read()
+        except Exception:
+            prev_yaml_text = None
+        merged = (relay_guard.merge_preserved_relay(text, prev_yaml_text)
+                  if prev_yaml_text else None)
+        if merged:
+            text = merged
+        else:
+            log.warning("test sub %s: relay preserved in meta only; "
+                        "previous YAML relay set could not merge", sub_id)
+        relay_rows = prev_relay_rows
     with open(store.converted_path(sub_id), "w", encoding="utf-8") as f:
         f.write(text)
     ok = sum(1 for r in direct if r.get("status") in ("ok", "slow"))
@@ -370,7 +397,9 @@ def run_test_for_sub(sub_id, workers=10):
                "chains_total": len(chains), "chains_ok": chain_ok,
                "best_speed_bps": max((_speed_of(r) for r in direct),
                                      default=0),
-               "elapsed_s": elapsed_s, "workers": workers}
+               "elapsed_s": elapsed_s, "workers": workers,
+               "aux_missing": aux_missing,
+               "relay_preserved": relay_preserved}
     store.update_sub_meta(
         sub_id, last_test_at=store.now_iso(), last_test=summary,
         featured=featured_rows, featured_relay=relay_rows,

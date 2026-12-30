@@ -20,6 +20,7 @@ import time
 BASE = "/Users/zin/sub-convert"
 sys.path.insert(0, BASE)
 import parser as subparser
+import relay_guard
 import store
 
 POOL_PATH = os.path.join(BASE, "data", "relay_pool.json")
@@ -619,6 +620,22 @@ def maybe_run(layout, state, delay_test_all):
         for c in sorted((c for c in pool.get("chains", [])
                          if c.get("alive")), key=_chain_rank)]
     _save_json(STATE_PATH, st)
+    # Zero-value alert (2026-12-28): relay==0 or exit alive==0 for
+    # >30 min mails once, re-reports <=6h, recovery mails once.
+    try:
+        sid = layout["vps_sub"]
+        exit_nodes = subparser.filter_real_nodes(
+            store.get_sub_nodes(sid) or [])
+        exit_alive = sum(
+            1 for n in exit_nodes
+            if state.get(f"{sid}:{n.get('name')}", {}).get("fails", 0) < 1
+            and not state.get(f"{sid}:{n.get('name')}", {})
+            .get("traffic_dead"))
+        relay_guard.check_zero(
+            total, exit_alive, len(exit_nodes),
+            builtin_alive=len(builtin), pool_alive=pool_alive, log=log)
+    except Exception as e:
+        log("relay zero-alert check failed:", e)
     log(f"relay count: {total} (builtin {builtin}, "
         f"pool {pool_alive}, shoc chains {shoc_chains}), "
         f"min total {MIN_RELAYS}, min pool {MIN_POOL_ALIVE}")

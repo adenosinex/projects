@@ -30,6 +30,7 @@ from pathlib import Path
 import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from starlette.background import BackgroundTask
 
 import jobs as jobstore
 import stats as sysstats
@@ -147,7 +148,9 @@ def _require_auth(request: Request):
 # ?access_code=, or a form field access_code / token (see
 # _resolve_credential). The console password still grants full access
 # (all projects + admin); admin endpoints (token-links, regenerate,
-# stats, github, prune, delete/cancel/retry) stay console-only.
+# stats, github, prune, delete/cancel/retry, scoped clear via
+# /api/jobs/clear) stay console-only; the token page's own clear
+# (/t/<scope>/<token>/api/jobs/clear) only touches that project.
 # Wrong scope or wrong/missing token -> 404 (do not reveal that the
 # path exists), same pattern as ping-test's /ping/<token>/.
 # Public link base: the cp.zin7.de nginx proxies everything to this
@@ -301,7 +304,7 @@ curl -H "X-Access-Code: __TOKEN__" -F "file=@录音.m4a" -F "type=asr" -F 'param
 <pre>curl -H "X-Access-Code: __TOKEN__" -F "file=@视频.mp4" -F "type=video_transcode" https://cp.zin7.de/api/jobs</pre>
 <p>token 还可以这样传：<code>Authorization: Bearer __TOKEN__</code>、网址后面加 <code>?token=__TOKEN__</code>、或者表单里加 <code>-F "access_code=__TOKEN__"</code>。默认 1080p，源视频更小就按原分辨率，绝不放大；HEVC 编码。可调参数（params JSON）：<code>{"scale":"720p"}</code>（1080p / 720p / 480p / original）、<code>{"vcodec":"h264"}</code>（hevc / h264）、<code>{"fps":30}</code>。</p>
 <h2>怎么查进度 / 下结果</h2>
-<p>这个页面每 3 秒自动刷新，任务列表里“下载”那一列可以直接点。也可以用这个链接的 API（不用登录）：<code>GET /t/__SCOPE__/__TOKEN__/api/jobs</code>，单个任务 <code>GET /t/__SCOPE__/__TOKEN__/api/jobs/&lt;任务ID&gt;</code>。下载：<code>curl https://cp.zin7.de/t/__SCOPE__/__TOKEN__/api/jobs/&lt;任务ID&gt;/download -o 结果.zip</code>，或者主接口 <code>curl -H "X-Access-Code: __TOKEN__" https://cp.zin7.de/api/jobs/&lt;任务ID&gt;/download -o 结果.zip</code>。视频成品只保留 3 天，记得及时下载。</p>""",
+<p>这个页面每 3 秒自动刷新，任务列表里“下载”那一列可以直接点。也可以用这个链接的 API（不用登录）：<code>GET /t/__SCOPE__/__TOKEN__/api/jobs</code>，单个任务 <code>GET /t/__SCOPE__/__TOKEN__/api/jobs/&lt;任务ID&gt;</code>。下载：<code>curl https://cp.zin7.de/t/__SCOPE__/__TOKEN__/api/jobs/&lt;任务ID&gt;/download -o 结果.zip</code>，或者主接口 <code>curl -H "X-Access-Code: __TOKEN__" https://cp.zin7.de/api/jobs/&lt;任务ID&gt;/download -o 结果.zip</code>。视频成品下载成功后服务器自动删除；未下载的只保留 3 天，过期自动清理，记得及时下载。</p>""",
     "ocr": """<p>这是 <b>OCR 图片转文字</b> 项目的订阅链接：<b>这个链接就是凭证</b>，拿着它就能提交任务、查进度、下载结果，不用登录。只能用这个项目的类型（ocr），不能碰别的项目，也不能管后台。</p>
 <h2>怎么提交任务（用这个链接的 token）</h2>
 <pre>curl -H "X-Access-Code: __TOKEN__" -F "file=@图片.png" -F "type=ocr" https://cp.zin7.de/api/jobs</pre>
@@ -315,21 +318,60 @@ TOKEN_PAGE_HTML = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <title>mac-compute · __LABEL__</title><style>body{font-family:sans-serif;max-width:900px;margin:2em auto;padding:0 1em}
 table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:6px;text-align:left}
 progress{width:120px}code{background:#f0f0f0;padding:1px 4px}pre{background:#f6f6f6;padding:10px;overflow:auto}
-.note{color:#888;font-size:14px}</style></head><body>
+.note{color:#888;font-size:14px}.job-detail td{background:#fafafa;color:#444;font-size:13px}</style></head><body>
 <h1>mac-compute · __LABEL__</h1>
 <p>__DESC__ · 订阅链接就是凭证：拿着这个链接就能提交这个项目的任务、查进度、下载结果，不用登录；不能碰别的项目，也不能管后台。</p>
 __INSTR__
 <h2>任务 <span id="updated" style="font-size:13px;color:#888;font-weight:normal"></span></h2>
-<p><button onclick="load()">刷新</button> <span class="note">每 3 秒自动刷新，只显示这个项目的任务。已完成的任务点“下载”拿结果。</span></p>
-<table><tr><th>ID</th><th>类型</th><th>文件</th><th>状态</th><th>进度</th><th>信息</th><th>创建时间</th><th>开始</th><th>完成</th><th>下载</th></tr><tbody id="tb"></tbody></table>
+<p><button onclick="load()">刷新</button> <button onclick="foldTerminal()">折叠已结束</button> <button onclick="expandAll()">展开全部</button> <button onclick="clearJobs(false)" style="color:#c00">清空已结束</button> <button onclick="clearJobs(true)" style="color:#c00">清空全部历史</button> <span id="clearMsg"></span></p>
+<p class="note">每 3 秒自动刷新，只显示这个项目的任务。进行中的任务默认展开，已完成/失败的默认折叠（只显示摘要行，点 ▶ 展开详情，任务刚完成时会自动折叠）；折叠状态刷新后保持。已完成的任务点“下载”拿结果。清空会删掉已结束任务的记录和输入/输出文件，进行中/排队中的任务不会被删。</p>
+<p id="counts" class="note"></p>
+<table><tr><th></th><th>文件</th><th>状态</th><th>进度</th><th>时间</th><th>下载</th></tr><tbody id="tb"></tbody></table>
 <script>
 const API='/t/__SCOPE__/__TOKEN__/api/jobs';
+const TERMINAL=['done','failed','dead','cancelled'];
+const STATUS_CN={queued:'排队中',running:'进行中',done:'已完成',failed:'失败',dead:'失败（死信）',cancelled:'已取消'};
+const LS_KEY='maccompute_fold___SCOPE__';
+let foldState={};try{foldState=JSON.parse(localStorage.getItem(LS_KEY)||'{}')||{};}catch(e){foldState={};}
+let prevStatus={},lastJobs=[];
+function saveFold(){try{localStorage.setItem(LS_KEY,JSON.stringify(foldState));}catch(e){}}
+function isExpanded(x){if(x.id in foldState)return !!foldState[x.id];return !TERMINAL.includes(x.status);}
 function fmt(ts){if(!ts)return '';let d=new Date(ts*1000);return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')+' '+String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0')+':'+String(d.getSeconds()).padStart(2,'0');}
-function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
-async function load(){let r;try{r=await fetch(API);}catch(e){document.getElementById('tb').innerHTML='<tr><td colspan="10">读取失败：网络错误</td></tr>';return;}
-if(!r.ok){document.getElementById('tb').innerHTML='<tr><td colspan="10">读取失败：'+r.status+'</td></tr>';return;}
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function rowHtml(x){
+  let exp=isExpanded(x);
+  let dl=x.status==='done'?(x.output_deleted?(x.downloaded_at?'已下载·已清理':'输出已清理'):`<a href="${API}/${encodeURIComponent(x.id)}/download">下载</a>`):'';
+  let summary=`<tr><td><button onclick="toggleJob('${x.id}',${!exp})" aria-expanded="${exp}" title="${exp?'折叠':'展开'}详情">${exp?'▼':'▶'}</button></td><td>${esc(x.filename)}</td><td>${esc(STATUS_CN[x.status]||x.status)}</td><td><progress value="${x.progress}" max="1"></progress> ${Math.round(x.progress*100)}%</td><td>${fmt(x.finished_at||x.started_at||x.created_at)}</td><td>${dl}</td></tr>`;
+  if(!exp)return summary;
+  let detail=`<tr class="job-detail"><td></td><td colspan="5">ID ${esc(x.id)} · 类型 ${esc(x.type)}<br>创建 ${fmt(x.created_at)} · 开始 ${fmt(x.started_at)||'—'} · 完成 ${fmt(x.finished_at)||'—'}${x.message?'<br>信息：'+esc(x.message):''}${x.error?'<br>错误：'+esc(x.error):''}</td></tr>`;
+  return summary+detail;
+}
+function render(){
+  let j=lastJobs;
+  let active=j.filter(x=>!TERMINAL.includes(x.status)).length;
+  document.getElementById('counts').textContent=j.length?('共 '+j.length+' 条 · 进行中/排队 '+active+' · 已结束 '+(j.length-active)+'（默认折叠）'):'';
+  document.getElementById('tb').innerHTML=j.length?j.map(rowHtml).join(''):'<tr><td colspan="6">暂无任务</td></tr>';
+}
+function toggleJob(id,exp){foldState[id]=exp;saveFold();render();}
+function foldTerminal(){lastJobs.forEach(x=>{if(TERMINAL.includes(x.status))foldState[x.id]=false;});saveFold();render();}
+function expandAll(){lastJobs.forEach(x=>{foldState[x.id]=true;});saveFold();render();}
+async function clearJobs(all){
+  let terminal=lastJobs.filter(x=>TERMINAL.includes(x.status)).length;
+  let active=lastJobs.length-terminal;
+  if(!terminal){alert('没有已结束的任务可清空。'+(active?('还有 '+active+' 个进行中/排队中的任务，不会被删。'):''));return;}
+  if(!confirm((all?'清空全部历史？':'清空已结束任务？')+'本项目已完成/失败/已取消的任务记录和它们的输入输出文件都会被删掉，删了就找不回来了。'+(active?('进行中/排队中的 '+active+' 个任务不会被删。'):'进行中或排队中的任务不会被删。')))return;
+  if(all&&!confirm('再确认一次：真的要清空全部历史吗？'))return;
+  let r=await fetch(API+'/clear',{method:'POST'});let j=await r.json().catch(()=>({}));
+  if(!r.ok){alert('清空失败：'+(j.detail||JSON.stringify(j)));return;}
+  (j.job_ids||[]).forEach(id=>{delete foldState[id];delete prevStatus[id];});saveFold();
+  document.getElementById('clearMsg').textContent='已清除 '+j.deleted_jobs+' 个任务，释放 '+(j.freed_bytes/1048576).toFixed(1)+' MB'+(j.active_jobs?('，还有 '+j.active_jobs+' 个进行中/排队中的任务未删除'):'');
+  load();
+}
+async function load(){let r;try{r=await fetch(API);}catch(e){document.getElementById('tb').innerHTML='<tr><td colspan="6">读取失败：网络错误</td></tr>';return;}
+if(!r.ok){document.getElementById('tb').innerHTML='<tr><td colspan="6">读取失败：'+r.status+'</td></tr>';return;}
 let j=await r.json();
-document.getElementById('tb').innerHTML=j.length?j.map(x=>`<tr><td>${esc(x.id)}</td><td>${esc(x.type)}</td><td>${esc(x.filename)}</td><td>${esc(x.status)}</td><td><progress value="${x.progress}" max="1"></progress> ${Math.round(x.progress*100)}%</td><td>${esc(x.message||'')}${esc(x.error?' '+x.error:'')}</td><td>${fmt(x.created_at)}</td><td>${fmt(x.started_at)}</td><td>${fmt(x.finished_at)}</td><td>${x.status==='done'?`<a href="${API}/${encodeURIComponent(x.id)}/download">下载</a>`:''}</td></tr>`).join(''):'<tr><td colspan="10">暂无任务</td></tr>';
+j.forEach(x=>{if(prevStatus[x.id]&&!TERMINAL.includes(prevStatus[x.id])&&TERMINAL.includes(x.status))delete foldState[x.id];prevStatus[x.id]=x.status;});
+saveFold();lastJobs=j;render();
 document.getElementById('updated').textContent='（更新于 '+new Date().toLocaleTimeString()+'）';}
 setInterval(load,3000);load();
 </script></body></html>"""
@@ -361,11 +403,37 @@ def token_get_job(scope: str, token: str, job_id: str):
     return _public_job(j)
 
 
-def _job_result_response(job_id):
+def _output_gone_msg(j):
+    if j.get("downloaded_at"):
+        return "成品已在下载成功后自动删除（服务器不保留临时视频），如需再次获取请重新提交任务"
+    return "输出文件已被清理（保留期过后自动删除，或磁盘紧张时被清理），请重新提交任务"
+
+
+def _delete_after_download(job_id):
+    """Background task after a complete video download: stamp
+    downloaded_at and delete the server-side output files. The job
+    record stays, marked output_deleted, so the UI / a repeat
+    download can explain the file is gone because it was already
+    downloaded (410), not a bare 404."""
+    try:
+        jobstore.update_job(job_id, downloaded_at=time.time())
+    except Exception:
+        pass
+    _remove_job_output(job_id, "downloaded by client")
+
+
+def _job_result_response(job_id, request=None, job_type=None):
     """Build the FileResponse for a done job's result zip (the zip is
     created on first download). The caller must already have checked
     the job is done and its output is present. FileResponse supports
-    Range requests, so downloads are resumable."""
+    Range requests, so downloads are resumable.
+
+    Video outputs are temporary: after a complete download (plain
+    GET, no Range) the server copy is deleted automatically.
+    Range/resume and HEAD requests never trigger deletion, and a
+    client disconnect mid-stream skips the background task.
+    Undownloaded video outputs are still swept after
+    VIDEO_OUTPUT_RETENTION_DAYS by the hourly prune."""
     out_dir = OUTPUT_DIR / job_id
     zip_path = out_dir / "result.zip"
     if not zip_path.exists():
@@ -373,11 +441,17 @@ def _job_result_response(job_id):
             for p in sorted(out_dir.rglob("*")):
                 if p.is_file() and p.name != "result.zip":
                     z.write(p, p.relative_to(out_dir))
-    return FileResponse(zip_path, filename=f"{job_id}.zip")
+    background = None
+    if (job_type in VIDEO_OUTPUT_RETENTION_TYPES and request is not None
+            and request.method == "GET"
+            and not request.headers.get("range")):
+        background = BackgroundTask(_delete_after_download, job_id)
+    return FileResponse(zip_path, filename=f"{job_id}.zip",
+                        background=background)
 
 
 @app.get("/t/{scope}/{token}/api/jobs/{job_id}/download")
-def token_download_job(scope: str, token: str, job_id: str):
+def token_download_job(scope: str, token: str, job_id: str, request: Request):
     """Download a done job's result with the project token (no login).
     Same zip as the main download endpoint; scoped to the token's
     job types (a job of another project -> 404)."""
@@ -388,8 +462,18 @@ def token_download_job(scope: str, token: str, job_id: str):
     if j["status"] != "done":
         raise HTTPException(404, "result not ready")
     if j.get("output_deleted"):
-        raise HTTPException(410, "输出文件已被清理（保留期过后自动删除，或磁盘紧张时被清理），请重新提交任务")
-    return _job_result_response(job_id)
+        raise HTTPException(410, _output_gone_msg(j))
+    return _job_result_response(job_id, request, j["type"])
+
+
+@app.post("/t/{scope}/{token}/api/jobs/clear")
+def token_clear_jobs(scope: str, token: str):
+    """Clear this project's finished history with the project token
+    (no login): deletes every terminal job of the token's types,
+    together with its input/output files. Queued/running jobs are
+    never touched; the response reports how many are still active."""
+    _check_scope_token(scope, token)
+    return _clear_terminal(TOKEN_SCOPES[scope]["types"])
 
 
 @app.get("/api/token-links")
@@ -460,7 +544,7 @@ details{border:1px solid #ddd;border-radius:8px;padding:10px 14px;margin:12px 0}
 summary{font-size:17px;font-weight:700;cursor:pointer}
 summary .sub{font-size:13px;color:#888;font-weight:400}
 .tok{word-break:break-all}
-h2{margin-top:1.5em}</style></head><body>
+h2{margin-top:1.5em}.job-detail td{background:#fafafa;color:#444;font-size:13px}</style></head><body>
 <h1>mac-compute · Mac mini M4</h1>
 <p>所有算力都在 Mac 上，客户端只上传 / 看进度 / 下载结果。<a href="/logout">退出登录</a> · <a href="/github">GitHub 上传</a></p>
 <p style="color:#888">点开一个项目，看它的订阅链接、调用方法和任务记录。每个项目有自己的订阅链接（token），拿着链接不用登录就能提交这个项目的任务、查进度、下载结果。</p>
@@ -494,7 +578,9 @@ h2{margin-top:1.5em}</style></head><body>
 <input name="params" placeholder='{"model":"accurate"}' size="20">
 <button>提交任务</button></form>
 <p data-msg></p>
-<table><tr><th>ID</th><th>类型</th><th>文件</th><th>状态</th><th>进度</th><th>信息</th><th>操作</th></tr><tbody data-tb></tbody></table>
+<p><button data-fold>折叠已结束</button> <button data-expand>展开全部</button> <button data-clear style="color:#c00">清空本项目已结束</button> <span data-clearmsg></span></p>
+<p style="color:#888;font-size:13px" data-counts></p>
+<table><tr><th></th><th>文件</th><th>状态</th><th>进度</th><th>操作</th></tr><tbody data-tb></tbody></table>
 </details>
 
 <details class="proj" data-scope="video_transcode" data-types="video_transcode">
@@ -509,7 +595,9 @@ h2{margin-top:1.5em}</style></head><body>
 <input name="params" placeholder='{"max_height":720}' size="20">
 <button>提交任务</button></form>
 <p data-msg></p>
-<table><tr><th>ID</th><th>类型</th><th>文件</th><th>状态</th><th>进度</th><th>信息</th><th>操作</th></tr><tbody data-tb></tbody></table>
+<p><button data-fold>折叠已结束</button> <button data-expand>展开全部</button> <button data-clear style="color:#c00">清空本项目已结束</button> <span data-clearmsg></span></p>
+<p style="color:#888;font-size:13px" data-counts></p>
+<table><tr><th></th><th>文件</th><th>状态</th><th>进度</th><th>操作</th></tr><tbody data-tb></tbody></table>
 </details>
 
 <details class="proj" data-scope="ocr" data-types="ocr">
@@ -524,7 +612,9 @@ h2{margin-top:1.5em}</style></head><body>
 <input name="params" placeholder='{}' size="20">
 <button>提交任务</button></form>
 <p data-msg></p>
-<table><tr><th>ID</th><th>类型</th><th>文件</th><th>状态</th><th>进度</th><th>信息</th><th>操作</th></tr><tbody data-tb></tbody></table>
+<p><button data-fold>折叠已结束</button> <button data-expand>展开全部</button> <button data-clear style="color:#c00">清空本项目已结束</button> <span data-clearmsg></span></p>
+<p style="color:#888;font-size:13px" data-counts></p>
+<table><tr><th></th><th>文件</th><th>状态</th><th>进度</th><th>操作</th></tr><tbody data-tb></tbody></table>
 </details>
 
 <details class="proj" data-scope="" data-types="video_thumbs,image_select,image_batch,face_cluster,data_csv,novel_index,vps_probe">
@@ -549,7 +639,9 @@ curl -u 用户名:密码 -F 'params={"target":"https://..."}' -F "type=vps_probe
 <input name="params" placeholder='{"top_n":10}' size="20">
 <button>提交任务</button></form>
 <p data-msg></p>
-<table><tr><th>ID</th><th>类型</th><th>文件</th><th>状态</th><th>进度</th><th>信息</th><th>操作</th></tr><tbody data-tb></tbody></table>
+<p><button data-fold>折叠已结束</button> <button data-expand>展开全部</button> <button data-clear style="color:#c00">清空本项目已结束</button> <span data-clearmsg></span></p>
+<p style="color:#888;font-size:13px" data-counts></p>
+<table><tr><th></th><th>文件</th><th>状态</th><th>进度</th><th>操作</th></tr><tbody data-tb></tbody></table>
 </details>
 
 <h2>历史管理</h2>
@@ -557,9 +649,33 @@ curl -u 用户名:密码 -F 'params={"target":"https://..."}' -F "type=vps_probe
 <p style="color:#888">历史最多保留 1000 条 / 90 天，超出的每小时自动清理一次；“清理旧历史”是立即执行一次。删除任务会同时删掉它的输入和输出文件，删了就找不回来了。进行中或排队中的任务不能删。视频成品（video_transcode）完成 3 天后自动删除，只留任务记录；磁盘紧张时（data/ 超过 30 GB 或剩余空间不足 20 GB）优先清理视频成品，仍不足时按大小清理其他已完成任务的输出文件。“清除全部历史”会删掉所有已完成/失败/已取消的任务（进行中或排队中的除外），需要点两次确认。</p>
 
 <script>
-function rowHtml(x){
-  return `<tr><td>${x.id}</td><td>${x.type}</td><td>${x.filename}</td><td>${x.status}</td><td><progress value="${x.progress}" max="1"></progress> ${Math.round(x.progress*100)}%</td><td>${x.message||''} ${x.error||''}</td><td>${x.status==='done'?(x.output_deleted?'输出已清理':`<a href="/api/jobs/${x.id}/download">下载</a>`):''} ${['failed','dead'].includes(x.status)?`<button onclick="retry('${x.id}')">重试</button>`:''} ${['queued','running'].includes(x.status)?`<button onclick="cancel('${x.id}')">取消</button>`:''} ${['done','failed','dead','cancelled'].includes(x.status)?`<button onclick="delJob('${x.id}')">删除</button>`:''}</td></tr>`;
+const TERMINAL=['done','failed','dead','cancelled'];
+const STATUS_CN={queued:'排队中',running:'进行中',done:'已完成',failed:'失败',dead:'失败（死信）',cancelled:'已取消'};
+let foldStates={},prevStatus={},lastJobsByTypes={};
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function fmt(ts){if(!ts)return '';let d=new Date(ts*1000);return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')+' '+String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0')+':'+String(d.getSeconds()).padStart(2,'0');}
+function foldState(types){
+  if(!(types in foldStates)){
+    try{foldStates[types]=JSON.parse(localStorage.getItem('maccompute_fold_console_'+types)||'{}')||{};}catch(e){foldStates[types]={};}
+  }
+  return foldStates[types];
 }
+function saveFold(types){try{localStorage.setItem('maccompute_fold_console_'+types,JSON.stringify(foldState(types)));}catch(e){}}
+function isExpanded(types,x){let st=foldState(types);if(x.id in st)return !!st[x.id];return !TERMINAL.includes(x.status);}
+function rowHtml(types,x){
+  let exp=isExpanded(types,x);
+  let summary=`<tr><td><button onclick="toggleJob('${types}','${x.id}',${!exp})" aria-expanded="${exp}" title="${exp?'折叠':'展开'}详情">${exp?'▼':'▶'}</button></td><td>${esc(x.filename)}</td><td>${esc(STATUS_CN[x.status]||x.status)}</td><td><progress value="${x.progress}" max="1"></progress> ${Math.round(x.progress*100)}%</td><td>${x.status==='done'?(x.output_deleted?(x.downloaded_at?'已下载·已清理':'输出已清理'):`<a href="/api/jobs/${x.id}/download">下载</a>`):''} ${['failed','dead'].includes(x.status)?`<button onclick="retry('${x.id}')">重试</button>`:''} ${['queued','running'].includes(x.status)?`<button onclick="cancel('${x.id}')">取消</button>`:''} ${TERMINAL.includes(x.status)?`<button onclick="delJob('${x.id}')">删除</button>`:''}</td></tr>`;
+  if(!exp)return summary;
+  let detail=`<tr class="job-detail"><td></td><td colspan="4">ID ${esc(x.id)} · 类型 ${esc(x.type)}<br>创建 ${fmt(x.created_at)} · 开始 ${fmt(x.started_at)||'—'} · 完成 ${fmt(x.finished_at)||'—'}${x.message?'<br>信息：'+esc(x.message):''}${x.error?'<br>错误：'+esc(x.error):''}</td></tr>`;
+  return summary+detail;
+}
+function renderSection(sec){
+  let types=sec.dataset.types,j=lastJobsByTypes[types]||[];
+  let active=j.filter(x=>!TERMINAL.includes(x.status)).length;
+  sec.querySelector('[data-counts]').textContent=j.length?('共 '+j.length+' 条 · 进行中/排队 '+active+' · 已结束 '+(j.length-active)+'（默认折叠，点 ▶ 展开；刚完成的任务会自动折叠）'):'暂无任务';
+  sec.querySelector('[data-tb]').innerHTML=j.map(x=>rowHtml(types,x)).join('');
+}
+function toggleJob(types,id,exp){foldState(types)[id]=exp;saveFold(types);document.querySelectorAll('.proj').forEach(sec=>{if(sec.dataset.types===types)renderSection(sec);});}
 async function load(){
   for (let sec of document.querySelectorAll('.proj')){
     let types = sec.dataset.types;
@@ -567,14 +683,36 @@ async function load(){
     if (r.status===401){ location.href='/'; return; }
     if (!r.ok) continue;
     let j = await r.json();
-    sec.querySelector('[data-tb]').innerHTML = j.map(rowHtml).join('');
+    let st=foldState(types),changed=false;
+    j.forEach(x=>{if(prevStatus[x.id]&&!TERMINAL.includes(prevStatus[x.id])&&TERMINAL.includes(x.status)){delete st[x.id];changed=true;}prevStatus[x.id]=x.status;});
+    if(changed)saveFold(types);
+    lastJobsByTypes[types]=j;
+    renderSection(sec);
   }
 }
+async function clearSection(sec){
+  let types=sec.dataset.types,j=lastJobsByTypes[types]||[];
+  let terminal=j.filter(x=>TERMINAL.includes(x.status)).length,active=j.length-terminal;
+  if(!terminal){alert('本项目没有已结束的任务可清空。'+(active?('还有 '+active+' 个进行中/排队中的任务，不会被删。'):''));return;}
+  if(!confirm('清空本项目已结束任务？已完成/失败/已取消的任务记录和它们的输入输出文件都会被删掉，删了就找不回来了。'+(active?('进行中/排队中的 '+active+' 个任务不会被删。'):'进行中或排队中的任务不会被删。')))return;
+  let r=await fetch('/api/jobs/clear?type='+encodeURIComponent(types),{method:'POST'});
+  let res=await r.json().catch(()=>({}));
+  if(!r.ok){alert('清空失败：'+(res.detail||JSON.stringify(res)));return;}
+  let st=foldState(types);(res.job_ids||[]).forEach(id=>{delete st[id];delete prevStatus[id];});saveFold(types);
+  sec.querySelector('[data-clearmsg]').textContent='已清除 '+res.deleted_jobs+' 个任务，释放 '+(res.freed_bytes/1048576).toFixed(1)+' MB'+(res.active_jobs?('，还有 '+res.active_jobs+' 个进行中/排队中的任务未删除'):'');
+  load();
+}
+document.querySelectorAll('.proj').forEach(sec=>{
+  let types=sec.dataset.types;
+  sec.querySelector('[data-fold]').onclick=()=>{(lastJobsByTypes[types]||[]).forEach(x=>{if(TERMINAL.includes(x.status))foldState(types)[x.id]=false;});saveFold(types);renderSection(sec);};
+  sec.querySelector('[data-expand]').onclick=()=>{(lastJobsByTypes[types]||[]).forEach(x=>{foldState(types)[x.id]=true;});saveFold(types);renderSection(sec);};
+  sec.querySelector('[data-clear]').onclick=()=>clearSection(sec);
+});
 async function retry(id){await fetch(`/api/jobs/${id}/retry`,{method:'POST'});load();}
 async function cancel(id){await fetch(`/api/jobs/${id}/cancel`,{method:'POST'});load();}
 async function delJob(id){if(!confirm('删除这个任务？它的输入和输出文件也会一起删掉，删了就找不回来了。'))return;let r=await fetch('/api/jobs/'+id,{method:'DELETE'});let j=await r.json();if(!r.ok){alert('删除失败：'+(j.detail||JSON.stringify(j)));return;}load();}
 async function pruneHist(){if(!confirm('按保留规则清理旧历史（最多 1000 条 / 90 天；视频成品只保留 3 天）？超出的任务和它们的文件会被删掉。'))return;let r=await fetch('/api/jobs/prune',{method:'POST'});let j=await r.json();document.getElementById('pruneMsg').textContent=r.ok?('已清理 '+j.deleted_jobs+' 个任务，释放 '+(j.freed_bytes/1048576).toFixed(1)+' MB'+(j.video_outputs_removed?('，视频成品 '+j.video_outputs_removed+' 个'):'' )+(j.guard_triggered?('，磁盘保护清理 '+j.guard_removed_jobs+' 个'):'')):('清理失败：'+(j.detail||JSON.stringify(j)));load();}
-async function clearAllHist(){if(!confirm('删除全部历史？所有已完成、失败、已取消的任务记录和它们的输入输出文件都会被删掉，删了就找不回来了。进行中或排队中的任务不会被删。'))return;if(!confirm('再确认一次：真的要清空全部历史吗？'))return;let r=await fetch('/api/jobs/clear-all',{method:'POST'});let j=await r.json();document.getElementById('pruneMsg').textContent=r.ok?('已清除 '+j.deleted_jobs+' 个任务，释放 '+(j.freed_bytes/1048576).toFixed(1)+' MB'+(j.active_jobs?('，还有 '+j.active_jobs+' 个进行中/排队中的任务未删除'):'')):('清除失败：'+(j.detail||JSON.stringify(j)));load();}
+async function clearAllHist(){if(!confirm('删除全部历史？所有已完成、失败、已取消的任务记录和它们的输入输出文件都会被删掉，删了就找不回来了。进行中或排队中的任务不会被删。'))return;if(!confirm('再确认一次：真的要清空全部历史吗？'))return;let r=await fetch('/api/jobs/clear-all',{method:'POST'});let j=await r.json();if(r.ok){try{Object.keys(localStorage).filter(k=>k.startsWith('maccompute_fold_')).forEach(k=>localStorage.removeItem(k));}catch(e){}foldStates={};prevStatus={};}document.getElementById('pruneMsg').textContent=r.ok?('已清除 '+j.deleted_jobs+' 个任务，释放 '+(j.freed_bytes/1048576).toFixed(1)+' MB'+(j.active_jobs?('，还有 '+j.active_jobs+' 个进行中/排队中的任务未删除'):'')):('清除失败：'+(j.detail||JSON.stringify(j)));load();}
 async function loadTokenLinks(){
   let r=await fetch('/api/token-links');if(r.status===401){location.href='/';return;}
   let j=await r.json();
@@ -1070,6 +1208,25 @@ def _run_prune(max_jobs=HISTORY_MAX_JOBS, max_age_days=HISTORY_MAX_AGE_DAYS):
     }
 
 
+def _clear_terminal(types=None):
+    """Delete all terminal jobs (optionally only the given types)
+    and their input/output files. Queued/running jobs are never
+    touched. Returns counts plus how many active jobs remain."""
+    deleted_ids, active = jobstore.clear_terminal(types)
+    files, freed = 0, 0
+    for job_id in deleted_ids:
+        n, b = _delete_job_files(job_id)
+        files += n
+        freed += b
+    if deleted_ids:
+        print(f"[clear] deleted {len(deleted_ids)} terminal jobs "
+              f"(types={types or 'all'}), freed {freed / 1048576:.1f} MB, "
+              f"{active} active kept", flush=True)
+    return {"deleted_jobs": len(deleted_ids), "deleted_files": files,
+            "freed_bytes": freed, "active_jobs": active,
+            "job_ids": deleted_ids}
+
+
 def _prune_loop():
     """Hourly retention pass (same rules as the on-demand prune)."""
     while True:
@@ -1217,6 +1374,22 @@ async def prune_jobs(request: Request):
     return _run_prune(max_jobs, max_age_days)
 
 
+@app.post("/api/jobs/clear")
+def clear_jobs(request: Request, type: str = ""):
+    """Clear finished history for one project's types (console-only),
+    e.g. ?type=video_transcode. Deletes every terminal job of those
+    types with its files; queued/running jobs are never touched and
+    their count is reported. No type = all types."""
+    _require_auth(request)
+    if type:
+        types = tuple(t for t in (x.strip() for x in type.split(","))
+                      if t in JOB_TYPES)
+        if not types:
+            raise HTTPException(400, "no valid job type in type=")
+        return _clear_terminal(types)
+    return _clear_terminal(None)
+
+
 @app.post("/api/jobs/clear-all")
 async def clear_all_jobs(request: Request):
     """Delete ALL terminal history at once (console-only). Same
@@ -1243,8 +1416,8 @@ def download(job_id: str, request: Request):
     if not j or j["status"] != "done":
         raise HTTPException(404, "result not ready")
     if j.get("output_deleted"):
-        raise HTTPException(410, "输出文件已被清理（保留期过后自动删除，或磁盘紧张时被清理），请重新提交任务")
-    return _job_result_response(job_id)
+        raise HTTPException(410, _output_gone_msg(j))
+    return _job_result_response(job_id, request, j["type"])
 
 
 @app.post("/api/jobs/{job_id}/cancel")

@@ -40,6 +40,13 @@ def init_db():
             conn.execute("ALTER TABLE jobs ADD COLUMN output_deleted INTEGER NOT NULL DEFAULT 0")
         except sqlite3.OperationalError:
             pass
+        # downloaded_at (2026-12-28): epoch of the first complete
+        # client download of a video output; the output files are
+        # deleted right after that download succeeds.
+        try:
+            conn.execute("ALTER TABLE jobs ADD COLUMN downloaded_at REAL")
+        except sqlite3.OperationalError:
+            pass
 
 
 def list_done_with_output(types=None):
@@ -182,6 +189,40 @@ def prune_history(max_jobs, max_age_days):
         for job_id in deleted:
             conn.execute("DELETE FROM jobs WHERE id=?", (job_id,))
     return deleted
+
+
+def clear_terminal(types=None):
+    """Delete ALL terminal jobs (done/failed/dead/cancelled),
+    optionally only the given types. Queued/running jobs are never
+    deleted. Returns (deleted_ids, active_count): the ids actually
+    deleted (rowcount-checked, so a job re-queued by a concurrent
+    retry is not reported deleted), and how many queued/running jobs
+    remain within the same type filter. File cleanup is the caller's
+    job (see app._delete_job_files)."""
+    with _lock, sqlite3.connect(DB_PATH) as conn:
+        if types:
+            ph = ",".join("?" * len(types))
+            active = conn.execute(
+                f"SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')"
+                f" AND type IN ({ph})", list(types)).fetchone()[0]
+            rows = conn.execute(
+                f"SELECT id FROM jobs WHERE status NOT IN ('queued','running')"
+                f" AND type IN ({ph})", list(types)).fetchall()
+        else:
+            active = conn.execute(
+                "SELECT COUNT(*) FROM jobs"
+                " WHERE status IN ('queued','running')").fetchone()[0]
+            rows = conn.execute(
+                "SELECT id FROM jobs"
+                " WHERE status NOT IN ('queued','running')").fetchall()
+        deleted = []
+        for (job_id,) in rows:
+            cur = conn.execute(
+                "DELETE FROM jobs WHERE id=?"
+                " AND status NOT IN ('queued','running')", (job_id,))
+            if cur.rowcount:
+                deleted.append(job_id)
+    return deleted, active
 
 
 def update_job(job_id, **fields):

@@ -19,6 +19,7 @@ import time
 BASE = "/Users/zin/sub-convert"
 sys.path.insert(0, BASE)
 import convert as converter
+import relay_guard
 import parser as subparser
 import runner
 import store
@@ -233,6 +234,24 @@ def rebuild_sub(sub_id, layout, state, tdoc):
     if os.path.exists(cpath):
         with open(cpath, encoding="utf-8") as f:
             old_text = f.read()
+    # P0 relay guard (deployed 2026-12-28): an empty-output round
+    # must not clear the subscription. All exits dead (e.g. rotated
+    # credentials, 2026-12-25) keeps the previous YAML untouched
+    # until a round produces alive nodes again; empty relay_rows
+    # keeps the previous featured_relay meta + 精选中继 group.
+    prev_relay_rows = meta.get("featured_relay") or []
+    if real and not alive and old_text:
+        log(f"guard: {meta.get('name')} alive 0/{len(real)}; "
+            "keeping previous YAML/meta, not overwriting")
+        return 0, len(real)
+    if not relay_rows and prev_relay_rows:
+        merged = relay_guard.merge_preserved_relay(text, old_text) \
+            if old_text else None
+        if merged:
+            text = merged
+        relay_rows = prev_relay_rows
+        log(f"guard: {meta.get('name')} relay_rows empty; preserved "
+            f"previous featured_relay ({len(prev_relay_rows)} chains)")
     if old_text != text:
         with open(cpath, "w", encoding="utf-8") as f:
             f.write(text)
